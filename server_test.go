@@ -157,6 +157,7 @@ func TestStatusFromError(t *testing.T) {
 		{ErrSSHFxOpUnsupported, tpkt(5, sshFxOPUnsupported)},
 		{io.EOF, tpkt(6, sshFxEOF)},
 		{os.ErrNotExist, tpkt(7, sshFxNoSuchFile)},
+		{connectionLostError(io.EOF), tpkt(8, sshFxConnectionLost)},
 	}
 	for _, tc := range testCases {
 		tc.pkt.StatusError.msg = tc.err.Error()

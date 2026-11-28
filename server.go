@@ -664,14 +664,15 @@ func statusFromError(id uint32, err error) *sshFxpStatusPacket {
 		return ret
 	}
 
-	if errors.Is(err, io.EOF) {
-		ret.StatusError.Code = sshFxEOF
-		return ret
-	}
-
+	// Check fxerr first: a connectionLostError wraps its cause, often io.EOF.
 	var e fxerr
 	if errors.As(err, &e) {
 		ret.StatusError.Code = uint32(e)
+		return ret
+	}
+
+	if errors.Is(err, io.EOF) {
+		ret.StatusError.Code = sshFxEOF
 		return ret
 	}
 
