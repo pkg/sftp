@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -531,6 +532,143 @@ func TestClientReadDirSuccess(t *testing.T) {
 	}
 	if entries[0].Name() != "file1" || entries[1].Name() != "file2" {
 		t.Errorf("entries = [%q %q], want [file1 file2]", entries[0].Name(), entries[1].Name())
+	}
+}
+
+// dirReplies returns a scripted server that lists the given batches of names
+// and then ends the listing with an EOF status, or drops the connection if
+// dropAtEnd is set.
+func dirReplies(batches [][]string, dropAtEnd bool) func(typ fxp, id uint32) (fxp, []byte, bool) {
+	return func(typ fxp, id uint32) (fxp, []byte, bool) {
+		switch typ {
+		case sshFxpOpendir:
+			return sshFxpHandle, marshalString(marshalUint32(nil, id), "somehandle"), true
+		case sshFxpReaddir:
+			if len(batches) == 0 {
+				if dropAtEnd {
+					return 0, nil, false
+				}
+				return sshFxpStatus, statusBody(marshalUint32(nil, id), sshFxEOF), true
+			}
+			body := marshalUint32(marshalUint32(nil, id), uint32(len(batches[0])))
+			for _, name := range batches[0] {
+				body = dirEntry(body, name)
+			}
+			batches = batches[1:]
+			return sshFxpName, body, true
+		case sshFxpClose:
+			return sshFxpStatus, statusBody(marshalUint32(nil, id), sshFxOk), true
+		default:
+			return 0, nil, false
+		}
+	}
+}
+
+func readdirNames(d *Dir, n int) ([]string, error) {
+	entries, err := d.Readdir(n)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names, err
+}
+
+func TestDirReaddir(t *testing.T) {
+	c := startScriptedClient(t, dirReplies([][]string{{"a"}, {".", "..", "b", "c"}}, false))
+	defer c.Close()
+
+	d, err := c.OpenDir("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	for _, want := range [][]string{{"a", "b"}, {"c"}} {
+		names, err := readdirNames(d, 2)
+		if err != nil || !slices.Equal(names, want) {
+			t.Fatalf("Readdir(2) = %v, %v, want %v, nil", names, err, want)
+		}
+	}
+	if names, err := readdirNames(d, 2); err != io.EOF || len(names) != 0 {
+		t.Fatalf("Readdir(2) = %v, %v, want no entries and io.EOF", names, err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Readdir(2); err != os.ErrClosed {
+		t.Fatalf("Readdir after Close error = %v, want %v", err, os.ErrClosed)
+	}
+}
+
+func TestDirReaddirConnectionLost(t *testing.T) {
+	c := startScriptedClient(t, dirReplies([][]string{{"a"}}, true))
+	defer c.Close()
+
+	d, err := c.OpenDir("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	if names, err := readdirNames(d, 1); err != nil || !slices.Equal(names, []string{"a"}) {
+		t.Fatalf("Readdir(1) = %v, %v, want [a], nil", names, err)
+	}
+	// subsequent calls return the same error
+	for range 2 {
+		if _, err := d.Readdir(1); errors.Is(err, io.EOF) || !errors.Is(err, ErrSSHFxConnectionLost) {
+			t.Fatalf("Readdir(1) error = %v, want %v", err, ErrSSHFxConnectionLost)
+		}
+	}
+}
+
+func TestDirReaddirEmptyReply(t *testing.T) {
+	c := startScriptedClient(t, dirReplies([][]string{{"a"}, {}, {"b"}}, false))
+	defer c.Close()
+
+	d, err := c.OpenDir("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	if names, err := readdirNames(d, 0); err != nil || !slices.Equal(names, []string{"a"}) {
+		t.Fatalf("Readdir(0) = %v, %v, want [a], nil", names, err)
+	}
+	if names, err := readdirNames(d, 1); err != io.EOF || len(names) != 0 {
+		t.Fatalf("Readdir(1) = %v, %v, want no entries and io.EOF", names, err)
+	}
+}
+
+func TestDirReaddirReusesBuffer(t *testing.T) {
+	c := startScriptedClient(t, dirReplies([][]string{{"a", "b", "c"}, {"d", "e"}}, false))
+	defer c.Close()
+
+	d, err := c.OpenDir("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	var got [][]os.FileInfo
+	for {
+		entries, err := d.Readdir(2)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, entries)
+	}
+	// entries returned earlier must not be overwritten by later batches
+	var names []string
+	for _, entries := range got {
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+	}
+	if want := []string{"a", "b", "c", "d", "e"}; !slices.Equal(names, want) {
+		t.Fatalf("names = %v, want %v", names, want)
 	}
 }
 

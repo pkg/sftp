@@ -399,72 +399,166 @@ func (c *Client) ReadDir(p string) ([]os.FileInfo, error) {
 	return c.ReadDirContext(context.Background(), p)
 }
 
-// ReadDirContext reads the directory named by p
-// and returns a list of directory entries.
-// The passed context can be used to cancel the operation
-// returning all entries listed up to the cancellation.
+// ReadDirContext reads the directory named by p and returns a list of directory
+// entries. The passed context can be used to cancel the listing returning all
+// entries listed up to the cancellation. Opening the directory is not affected
+// by the context.
 func (c *Client) ReadDirContext(ctx context.Context, p string) ([]os.FileInfo, error) {
-	handle, err := c.opendir(ctx, p)
+	d, err := c.OpenDir(p)
 	if err != nil {
 		return nil, err
 	}
-	defer c.close(handle) // this has to defer earlier than the lock below
-	var entries []os.FileInfo
-	var done = false
-	for !done {
-		id := c.nextID()
-		typ, data, err1 := c.sendPacket(ctx, nil, &sshFxpReaddirPacket{
-			ID:     id,
-			Handle: handle,
-		})
-		if err1 != nil {
-			err = err1
-			done = true
-			break
+	defer d.Close()
+
+	return d.ReaddirContext(ctx, 0)
+}
+
+// readdir sends a single SSH_FXP_READDIR request and appends the entries of
+// the reply to buf, or returns io.EOF at the end of the listing. It never
+// returns both entries and an error.
+func (c *Client) readdir(ctx context.Context, handle string, buf []os.FileInfo) ([]os.FileInfo, error) {
+	id := c.nextID()
+	typ, data, err := c.sendPacket(ctx, nil, &sshFxpReaddirPacket{
+		ID:     id,
+		Handle: handle,
+	})
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			// a closed transport is a lost connection, not the end of the listing
+			err = ErrSSHFxConnectionLost
 		}
-		switch typ {
-		case sshFxpName:
-			data, err = unmarshalSID(id, data)
+		return nil, err
+	}
+	switch typ {
+	case sshFxpName:
+		data, err = unmarshalSID(id, data)
+		if err != nil {
+			return nil, err
+		}
+		var count int
+		count, data, err = unmarshalCount(data)
+		if err != nil {
+			return nil, err
+		}
+		if count == 0 {
+			// an empty reply ends the listing, as in OpenSSH
+			return nil, io.EOF
+		}
+		entries := buf
+		for range count {
+			var filename string
+			filename, data, err = unmarshalStringSafe(data)
 			if err != nil {
 				return nil, err
 			}
-			var count int
-			count, data, err = unmarshalCount(data)
+			_, data, err = unmarshalStringSafe(data) // discard longname
 			if err != nil {
 				return nil, err
 			}
-			for range count {
-				var filename string
-				filename, data, err = unmarshalStringSafe(data)
-				if err != nil {
-					return nil, err
-				}
-				_, data, err = unmarshalStringSafe(data) // discard longname
-				if err != nil {
-					return nil, err
-				}
-				var attr *FileStat
-				attr, data, err = unmarshalAttrs(data)
-				if err != nil {
-					return nil, err
-				}
-				if filename == "." || filename == ".." {
-					continue
-				}
-				entries = append(entries, fileInfoFromStat(attr, path.Base(filename)))
+			var attr *FileStat
+			attr, data, err = unmarshalAttrs(data)
+			if err != nil {
+				return nil, err
 			}
-		case sshFxpStatus:
-			// TODO(dfc) scope warning!
-			err = normaliseError(unmarshalStatus(id, data))
-			done = true
-		default:
-			return nil, unimplementedPacketErr(typ)
+			if filename == "." || filename == ".." {
+				continue
+			}
+			entries = append(entries, fileInfoFromStat(attr, path.Base(filename)))
 		}
+		return entries, nil
+	case sshFxpStatus:
+		err = normaliseError(unmarshalStatus(id, data))
+		if err == nil {
+			// SSH_FX_OK ends the listing too
+			err = io.EOF
+		}
+		return nil, err
+	default:
+		return nil, unimplementedPacketErr(typ)
 	}
-	if err == io.EOF {
-		err = nil
+}
+
+// Dir represents a remote directory opened for reading.
+//
+// The methods of Dir are safe for concurrent use.
+// Close waits for a pending read to return.
+type Dir struct {
+	c      *Client
+	handle string
+
+	mu      sync.Mutex
+	closed  bool
+	entries []os.FileInfo // last batch received from the server, reused for the next one
+	pos     int           // entries[pos:] have not been returned yet
+	err     error         // first error, returned once entries is drained
+}
+
+// OpenDir opens the directory named by p for reading.
+// The returned Dir must be closed to release the remote handle.
+func (c *Client) OpenDir(p string) (*Dir, error) {
+	// Not cancelable: returning before the reply would leak the handle
+	// the server may have already opened.
+	handle, err := c.opendir(context.Background(), p)
+	if err != nil {
+		return nil, err
 	}
-	return entries, err
+	return &Dir{c: c, handle: handle}, nil
+}
+
+// Close closes the Dir, rendering it unusable for reading.
+// Close will return an error if it has already been called.
+func (d *Dir) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.closed {
+		return os.ErrClosed
+	}
+	d.closed = true
+	d.entries = nil
+	d.pos = 0
+
+	return d.c.close(d.handle)
+}
+
+// Readdir calls ReaddirContext with the background context.
+func (d *Dir) Readdir(n int) ([]os.FileInfo, error) {
+	return d.ReaddirContext(context.Background(), n)
+}
+
+// ReaddirContext reads the directory like os.File.Readdir, without "." and
+// "..". If an error other than io.EOF occurs, all subsequent calls return it.
+// A transport failure is reported as ErrSSHFxConnectionLost, never as io.EOF.
+func (d *Dir) ReaddirContext(ctx context.Context, n int) ([]os.FileInfo, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.closed {
+		return nil, os.ErrClosed
+	}
+
+	var ret []os.FileInfo
+	for n <= 0 || len(ret) < n {
+		if d.pos == len(d.entries) {
+			if d.err != nil {
+				break
+			}
+			clear(d.entries) // drop references to the previous batch
+			d.entries, d.err = d.c.readdir(ctx, d.handle, d.entries[:0])
+			d.pos = 0
+			continue
+		}
+		k := len(d.entries) - d.pos
+		if n > 0 {
+			k = min(k, n-len(ret))
+		}
+		ret = append(ret, d.entries[d.pos:d.pos+k]...)
+		d.pos += k
+	}
+	if d.err == io.EOF && (n <= 0 || len(ret) > 0) {
+		return ret, nil
+	}
+	return ret, d.err
 }
 
 func (c *Client) opendir(ctx context.Context, path string) (handle string, err error) {
