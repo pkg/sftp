@@ -198,6 +198,33 @@ func TestRequestWrite(t *testing.T) {
 	checkRequestServerAllocator(t, p)
 }
 
+// writeOnlyHandler hides OpenFileWriter, so write handles use fileput.
+type writeOnlyHandler struct {
+	FileWriter
+}
+
+func TestRequestReadOnWriteOnlyHandle(t *testing.T) {
+	handlers := InMemHandler()
+	handlers.FilePut = writeOnlyHandler{handlers.FilePut}
+	p := clientRequestServerPairWithHandlers(t, handlers)
+	defer p.Close()
+
+	_, err := putTestFile(p.cli, "/foo", "abcdef")
+	require.NoError(t, err)
+
+	f, err := p.cli.OpenFile("/foo", os.O_WRONLY)
+	require.NoError(t, err)
+	buf := make([]byte, 3)
+	_, err = f.ReadAt(buf, 0)
+	assert.Error(t, err)
+	require.NoError(t, f.Close())
+
+	content, err := getTestFile(p.cli, "/foo")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("abcdef"), content)
+	checkRequestServerAllocator(t, p)
+}
+
 func TestRequestWriteEmpty(t *testing.T) {
 	p := clientRequestServerPair(t)
 	defer p.Close()
