@@ -405,6 +405,10 @@ func fileget(h FileReader, r *Request, pkt requestPacket, alloc *allocator, orde
 		return statusFromError(pkt.id(), errors.New("unexpected read packet"))
 	}
 
+	if _, ok := pkt.(*sshFxpReadPacket); !ok {
+		return statusFromError(pkt.id(), errors.New("file not open for writing"))
+	}
+
 	data, offset, _ := packetData(pkt, alloc, orderID, maxTxPacket)
 
 	n, err := rd.ReadAt(data, offset)
@@ -425,6 +429,10 @@ func fileput(h FileWriter, r *Request, pkt requestPacket, alloc *allocator, orde
 	wr := r.getWriterAt()
 	if wr == nil {
 		return statusFromError(pkt.id(), errors.New("unexpected write packet"))
+	}
+
+	if _, ok := pkt.(*sshFxpWritePacket); !ok {
+		return statusFromError(pkt.id(), errors.New("file not open for reading"))
 	}
 
 	data, offset, _ := packetData(pkt, alloc, orderID, maxTxPacket)
