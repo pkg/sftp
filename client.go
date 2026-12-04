@@ -1512,31 +1512,32 @@ func (f *File) writeToSequential(w io.Writer) (written int64, err error) {
 	}
 }
 
-// WriteToLimited asks the server to copy n bytes from f, starting at f's current offset,
-// to dst, starting at dst's current offset, using the "copy-data" extension,
+// CopyData asks the server to copy n bytes from f to dst using the "copy-data" extension,
 // so the data does not pass through the client.
-// On success, the offsets of both f and dst are advanced by n.
+// The bytes are read from f starting at offset at, and written to dst starting at the same offset at.
+// CopyData follows io.ReaderAt and io.WriterAt semantics: the offsets of f and dst are not changed.
 //
 // The server only reports success or failure, not how many bytes it copied.
-// If f is shorter than expected (for example: because it is truncated while the copy runs),
+// If f is shorter than at+n (for example: because it is truncated while the copy runs),
 // the server may stop at EOF and still report success.
 // Callers that need to be sure should check the size of dst afterwards.
+//
+// Copying zero bytes is a no-op, and no request is sent.
 //
 // f and dst must be [File] structs opened by the same [Client].
 // They may be the same [File]; whether copying within one handle is allowed is up to the server.
 //
-// If the server does not advertise "copy-data", WriteToLimited returns
+// If the server does not advertise "copy-data", CopyData returns
 // a *StatusError with the code SSH_FX_OP_UNSUPPORTED, and no request is sent.
-func (f *File) WriteToLimited(dst *File, n int64) error {
-	if dst == nil || n < 0 {
+func (f *File) CopyData(dst *File, at, n int64) error {
+	if dst == nil || at < 0 || n < 0 {
 		return os.ErrInvalid
 	}
 	if dst.c != f.c {
-		return errors.New("sftp: WriteToLimited: source and destination belong to different clients")
+		return errors.New("sftp: CopyData: source and destination belong to different clients")
 	}
 	if n == 0 {
-		// Copying zero bytes is a no-op.
-		// (copy-data reads a length of zero as "until EOF", so it must never be sent.)
+		// copy-data reads a length of zero as "until EOF", so it must never be sent.
 		return nil
 	}
 	if data, ok := f.c.HasExtension("copy-data"); !ok || data != "1" {
@@ -1547,18 +1548,18 @@ func (f *File) WriteToLimited(dst *File, n int64) error {
 	}
 
 	if dst == f {
-		f.mu.Lock()
-		defer f.mu.Unlock()
+		f.mu.RLock()
+		defer f.mu.RUnlock()
 
 		if f.handle == "" {
 			return os.ErrClosed
 		}
 
-		return f.copyData(f, n)
+		return f.c.copyData(f.handle, f.handle, at, n)
 	}
 
-	// Take the two locks in a fixed order (by handle) so that two concurrent calls
-	// going in opposite directions between the same files cannot deadlock.
+	// Take the two read locks in a fixed order (by handle), so that two calls
+	// going in opposite directions cannot deadlock behind a waiting writer, such as Close.
 	f.mu.RLock()
 	srcHandle := f.handle
 	f.mu.RUnlock()
@@ -1573,36 +1574,34 @@ func (f *File) WriteToLimited(dst *File, n int64) error {
 
 	first, second := f, dst
 	if dstHandle < srcHandle {
-		first, second = second, first
+		first, second = dst, f
 	}
-	first.mu.Lock()
-	defer first.mu.Unlock()
-	second.mu.Lock()
-	defer second.mu.Unlock()
+	first.mu.RLock()
+	defer first.mu.RUnlock()
+	second.mu.RLock()
+	defer second.mu.RUnlock()
 
 	// Either file may have been closed, or closed and reopened, while we were not holding its lock.
 	if f.handle == "" || dst.handle == "" {
 		return os.ErrClosed
 	}
 	if f.handle != srcHandle || dst.handle != dstHandle {
-		return errors.New("sftp: WriteToLimited: file handle changed while acquiring locks")
+		return errors.New("sftp: CopyData: file handle changed while acquiring locks")
 	}
 
-	return f.copyData(dst, n)
+	return f.c.copyData(f.handle, dst.handle, at, n)
 }
 
-// copyData sends a copy-data request from f to dst at their current offsets,
-// and advances both offsets by n on success.
-// The caller must hold the locks of f and dst.
-func (f *File) copyData(dst *File, n int64) error {
-	id := f.c.nextID()
-	typ, data, err := f.c.sendPacket(context.Background(), nil, &sshFxpCopyDataPacket{
+// copyData sends one copy-data request and waits for the status reply.
+func (c *Client) copyData(srcHandle, dstHandle string, at, n int64) error {
+	id := c.nextID()
+	typ, data, err := c.sendPacket(context.Background(), nil, &sshFxpCopyDataPacket{
 		ID:             id,
-		ReadFromHandle: f.handle,
-		ReadFromOffset: uint64(f.offset),
+		ReadFromHandle: srcHandle,
+		ReadFromOffset: uint64(at),
 		ReadDataLength: uint64(n),
-		WriteToHandle:  dst.handle,
-		WriteToOffset:  uint64(dst.offset),
+		WriteToHandle:  dstHandle,
+		WriteToOffset:  uint64(at),
 	})
 	if err != nil {
 		return err
@@ -1610,22 +1609,10 @@ func (f *File) copyData(dst *File, n int64) error {
 
 	switch typ {
 	case sshFxpStatus:
-		if err := normaliseError(unmarshalStatus(id, data)); err != nil {
-			return err
-		}
+		return normaliseError(unmarshalStatus(id, data))
 	default:
 		return unimplementedPacketErr(typ)
 	}
-
-	if dst == f {
-		f.offset += n
-		return nil
-	}
-
-	f.offset += n
-	dst.offset += n
-
-	return nil
 }
 
 // WriteTo writes the file to the given Writer.

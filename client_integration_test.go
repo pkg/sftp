@@ -931,7 +931,7 @@ func TestClientLink(t *testing.T) {
 	}
 }
 
-func TestClientWriteToLimited(t *testing.T) {
+func TestClientCopyData(t *testing.T) {
 	sftp, cmd := testClient(t, READWRITE, NODELAY)
 	defer cmd.Wait()
 	defer sftp.Close()
@@ -940,7 +940,7 @@ func TestClientWriteToLimited(t *testing.T) {
 		t.Skip("server does not support copy-data")
 	}
 
-	dir, err := ioutil.TempDir("", "sftptest-writetolimited")
+	dir, err := ioutil.TempDir("", "sftptest-copydata")
 	require.NoError(t, err)
 	defer os.RemoveAll(dir)
 
@@ -959,7 +959,7 @@ func TestClientWriteToLimited(t *testing.T) {
 		dst, err := sftp.Create(dstPath)
 		require.NoError(t, err)
 
-		require.NoError(t, src.WriteToLimited(dst, int64(len(data))))
+		require.NoError(t, src.CopyData(dst, 0, int64(len(data))))
 		require.NoError(t, dst.Close())
 
 		got, err := ioutil.ReadFile(dstPath)
@@ -967,35 +967,37 @@ func TestClientWriteToLimited(t *testing.T) {
 		assert.True(t, bytes.Equal(data, got), "copied data does not match source")
 	})
 
-	t.Run("offsets", func(t *testing.T) {
+	t.Run("range at offset", func(t *testing.T) {
 		src, err := sftp.Open(srcPath)
 		require.NoError(t, err)
 		defer src.Close()
 
-		dstPath := filepath.Join(dir, "offsets")
+		dstPath := filepath.Join(dir, "range")
 		dst, err := sftp.Create(dstPath)
 		require.NoError(t, err)
 
-		const srcOffset, length, dstOffset = 1000, 70000, 10
-		_, err = src.Seek(srcOffset, io.SeekStart)
+		// Move both offsets, to check that CopyData neither uses nor changes them.
+		const srcPos, dstPos = 5, 7
+		_, err = src.Seek(srcPos, io.SeekStart)
 		require.NoError(t, err)
-		_, err = dst.Seek(dstOffset, io.SeekStart)
+		_, err = dst.Seek(dstPos, io.SeekStart)
 		require.NoError(t, err)
 
-		require.NoError(t, src.WriteToLimited(dst, length))
+		const at, length = 1000, 70000
+		require.NoError(t, src.CopyData(dst, at, length))
 
 		pos, err := src.Seek(0, io.SeekCurrent)
 		require.NoError(t, err)
-		assert.Equal(t, int64(srcOffset+length), pos)
+		assert.Equal(t, int64(srcPos), pos, "source offset changed")
 		pos, err = dst.Seek(0, io.SeekCurrent)
 		require.NoError(t, err)
-		assert.Equal(t, int64(dstOffset+length), pos)
+		assert.Equal(t, int64(dstPos), pos, "destination offset changed")
 		require.NoError(t, dst.Close())
 
 		got, err := ioutil.ReadFile(dstPath)
 		require.NoError(t, err)
-		require.Len(t, got, dstOffset+length)
-		assert.True(t, bytes.Equal(data[srcOffset:srcOffset+length], got[dstOffset:]), "copied range does not match source")
+		require.Len(t, got, at+length)
+		assert.True(t, bytes.Equal(data[at:at+length], got[at:]), "copied range does not match source")
 	})
 
 	t.Run("zero length", func(t *testing.T) {
@@ -1007,7 +1009,7 @@ func TestClientWriteToLimited(t *testing.T) {
 		dst, err := sftp.Create(dstPath)
 		require.NoError(t, err)
 
-		require.NoError(t, src.WriteToLimited(dst, 0))
+		require.NoError(t, src.CopyData(dst, 0, 0))
 		require.NoError(t, dst.Close())
 
 		st, err := os.Stat(dstPath)
@@ -1023,8 +1025,9 @@ func TestClientWriteToLimited(t *testing.T) {
 		require.NoError(t, err)
 		defer dst.Close()
 
-		assert.ErrorIs(t, src.WriteToLimited(dst, -1), os.ErrInvalid)
-		assert.ErrorIs(t, src.WriteToLimited(nil, 1), os.ErrInvalid)
+		assert.ErrorIs(t, src.CopyData(dst, 0, -1), os.ErrInvalid)
+		assert.ErrorIs(t, src.CopyData(dst, -1, 1), os.ErrInvalid)
+		assert.ErrorIs(t, src.CopyData(nil, 0, 1), os.ErrInvalid)
 	})
 
 	t.Run("same file", func(t *testing.T) {
@@ -1035,12 +1038,12 @@ func TestClientWriteToLimited(t *testing.T) {
 		// OpenSSH refuses a copy within one handle; the point is that the client
 		// passes the request to the server and does not deadlock on its own lock.
 		done := make(chan error, 1)
-		go func() { done <- src.WriteToLimited(src, 1) }()
+		go func() { done <- src.CopyData(src, 0, 1) }()
 		select {
 		case err := <-done:
 			assert.Error(t, err)
 		case <-time.After(10 * time.Second):
-			t.Fatal("WriteToLimited deadlocked on the same file")
+			t.Fatal("CopyData deadlocked on the same file")
 		}
 	})
 
@@ -1053,33 +1056,35 @@ func TestClientWriteToLimited(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, dst.Close())
 
-		assert.ErrorIs(t, src.WriteToLimited(dst, 1), os.ErrClosed)
+		assert.ErrorIs(t, src.CopyData(dst, 0, 1), os.ErrClosed)
 	})
 
-	t.Run("opposite directions concurrently", func(t *testing.T) {
+	t.Run("opposite directions with concurrent close", func(t *testing.T) {
 		a, err := sftp.OpenFile(filepath.Join(dir, "a"), os.O_RDWR|os.O_CREATE)
 		require.NoError(t, err)
-		defer a.Close()
 		b, err := sftp.OpenFile(filepath.Join(dir, "b"), os.O_RDWR|os.O_CREATE)
 		require.NoError(t, err)
-		defer b.Close()
 		_, err = a.Write(data[:4096])
 		require.NoError(t, err)
 		_, err = b.Write(data[:4096])
 		require.NoError(t, err)
 
 		var wg sync.WaitGroup
-		for range 50 {
+		for i := range 50 {
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				_ = a.WriteToLimited(b, 1)
+				_ = a.CopyData(b, int64(i), 1)
 			}()
 			go func() {
 				defer wg.Done()
-				_ = b.WriteToLimited(a, 1)
+				_ = b.CopyData(a, int64(i), 1)
 			}()
 		}
+		// Close takes the write lock while copies hold read locks.
+		wg.Add(2)
+		go func() { defer wg.Done(); _ = a.Close() }()
+		go func() { defer wg.Done(); _ = b.Close() }()
 
 		done := make(chan struct{})
 		go func() {
@@ -1089,12 +1094,12 @@ func TestClientWriteToLimited(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(10 * time.Second):
-			t.Fatal("WriteToLimited deadlocked")
+			t.Fatal("CopyData deadlocked")
 		}
 	})
 }
 
-func TestClientWriteToLimitedUnsupported(t *testing.T) {
+func TestClientCopyDataUnsupported(t *testing.T) {
 	sftp, cmd := testClient(t, READWRITE, NODELAY)
 	defer cmd.Wait()
 	defer sftp.Close()
@@ -1105,7 +1110,7 @@ func TestClientWriteToLimitedUnsupported(t *testing.T) {
 		t.Skip("server supports copy-data")
 	}
 
-	dir, err := ioutil.TempDir("", "sftptest-writetolimited-unsupported")
+	dir, err := ioutil.TempDir("", "sftptest-copydata-unsupported")
 	require.NoError(t, err)
 	defer os.RemoveAll(dir)
 
@@ -1116,7 +1121,7 @@ func TestClientWriteToLimitedUnsupported(t *testing.T) {
 	require.NoError(t, err)
 	defer dst.Close()
 
-	err = src.WriteToLimited(dst, 1)
+	err = src.CopyData(dst, 0, 1)
 	var statusErr *StatusError
 	require.ErrorAs(t, err, &statusErr)
 	assert.Equal(t, ErrSSHFxOpUnsupported, statusErr.FxCode())
