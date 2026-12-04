@@ -1606,6 +1606,109 @@ func (f *File) writeToSequential(w io.Writer) (written int64, err error) {
 	}
 }
 
+// CopyData asks the server to copy n bytes from f to dst using the "copy-data" extension,
+// so the data does not pass through the client.
+// The bytes are read from f starting at offset at, and written to dst starting at the same offset at.
+// CopyData follows io.ReaderAt and io.WriterAt semantics: the offsets of f and dst are not changed.
+//
+// The server only reports success or failure, not how many bytes it copied.
+// If f is shorter than at+n (for example: because it is truncated while the copy runs),
+// the server may stop at EOF and still report success.
+// Callers that need to be sure should check the size of dst afterwards.
+//
+// Copying zero bytes is a no-op, and no request is sent.
+//
+// f and dst must be [File] structs opened by the same [Client].
+// They may be the same [File]; whether copying within one handle is allowed is up to the server.
+//
+// If the server does not advertise "copy-data", CopyData returns
+// a *StatusError with the code SSH_FX_OP_UNSUPPORTED, and no request is sent.
+func (f *File) CopyData(dst *File, at, n int64) error {
+	if dst == nil || at < 0 || n < 0 {
+		return os.ErrInvalid
+	}
+	if dst.c != f.c {
+		return errors.New("sftp: CopyData: source and destination belong to different clients")
+	}
+	if n == 0 {
+		// copy-data reads a length of zero as "until EOF", so it must never be sent.
+		return nil
+	}
+	if data, ok := f.c.HasExtension("copy-data"); !ok || data != "1" {
+		return &StatusError{
+			Code: sshFxOPUnsupported,
+			msg:  "copy-data not supported",
+		}
+	}
+
+	if dst == f {
+		f.mu.RLock()
+		defer f.mu.RUnlock()
+
+		if f.handle == "" {
+			return os.ErrClosed
+		}
+
+		return f.c.copyData(f.handle, f.handle, at, n)
+	}
+
+	// Take the two read locks in a fixed order (by handle), so that two calls
+	// going in opposite directions cannot deadlock behind a waiting writer, such as Close.
+	f.mu.RLock()
+	srcHandle := f.handle
+	f.mu.RUnlock()
+
+	dst.mu.RLock()
+	dstHandle := dst.handle
+	dst.mu.RUnlock()
+
+	if srcHandle == "" || dstHandle == "" {
+		return os.ErrClosed
+	}
+
+	first, second := f, dst
+	if dstHandle < srcHandle {
+		first, second = dst, f
+	}
+	first.mu.RLock()
+	defer first.mu.RUnlock()
+	second.mu.RLock()
+	defer second.mu.RUnlock()
+
+	// Either file may have been closed, or closed and reopened, while we were not holding its lock.
+	if f.handle == "" || dst.handle == "" {
+		return os.ErrClosed
+	}
+	if f.handle != srcHandle || dst.handle != dstHandle {
+		return errors.New("sftp: CopyData: file handle changed while acquiring locks")
+	}
+
+	return f.c.copyData(f.handle, dst.handle, at, n)
+}
+
+// copyData sends one copy-data request and waits for the status reply.
+func (c *Client) copyData(srcHandle, dstHandle string, at, n int64) error {
+	id := c.nextID()
+	typ, data, err := c.sendPacket(context.Background(), nil, &sshFxpCopyDataPacket{
+		ID:             id,
+		ReadFromHandle: srcHandle,
+		ReadFromOffset: uint64(at),
+		ReadDataLength: uint64(n),
+		WriteToHandle:  dstHandle,
+		WriteToOffset:  uint64(at),
+	})
+	if err != nil {
+		return err
+	}
+
+	switch typ {
+	case sshFxpStatus:
+		return normaliseError(unmarshalStatus(id, data))
+	default:
+		return unimplementedPacketErr(typ)
+	}
+}
+
 // WriteTo writes the file to the given Writer.
 // The return value is the number of bytes written.
 // Any error encountered during the write is also returned.
