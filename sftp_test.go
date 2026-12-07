@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"syscall"
 	"testing"
 
@@ -19,6 +21,9 @@ func TestErrFxCode(t *testing.T) {
 		{err: EBADF, fx: ErrSSHFxFailure},
 		{err: syscall.ENOENT, fx: ErrSSHFxNoSuchFile},
 		{err: syscall.EPERM, fx: ErrSSHFxPermissionDenied},
+		{err: os.ErrPermission, fx: ErrSSHFxPermissionDenied},
+		{err: &fs.PathError{Op: "open", Path: "/foo", Err: fs.ErrPermission}, fx: ErrSSHFxPermissionDenied},
+		{err: &os.LinkError{Op: "rename", Old: "/foo", New: "/bar", Err: syscall.EACCES}, fx: ErrSSHFxPermissionDenied},
 		{err: io.EOF, fx: ErrSSHFxEOF},
 		{err: fmt.Errorf("wrapped permission denied error: %w", ErrSSHFxPermissionDenied), fx: ErrSSHFxPermissionDenied},
 		{err: fmt.Errorf("wrapped op unsupported error: %w", ErrSSHFxOpUnsupported), fx: ErrSSHFxOpUnsupported},
