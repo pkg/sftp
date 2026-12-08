@@ -531,6 +531,10 @@ func filelist(h FileLister, r *Request, pkt requestPacket) responsePacket {
 		return statusFromError(pkt.id(), errors.New("unexpected dir packet"))
 	}
 
+	if _, ok := pkt.(*sshFxpReaddirPacket); !ok {
+		return statusFromError(pkt.id(), errors.New("unexpected packet type for directory listing"))
+	}
+
 	offset := r.lsNext()
 	finfo := make([]os.FileInfo, MaxFilelist)
 	n, err := lister.ListAt(finfo, offset)

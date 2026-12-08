@@ -1141,3 +1141,54 @@ func TestRequestServerPipelinedOpenRead(t *testing.T) {
 	cliConn.Close()
 	<-serveDone
 }
+
+func TestRequestReadWriteOnDirHandle(t *testing.T) {
+	p := clientRequestServerPair(t)
+	defer p.Close()
+
+	_, err := putTestFile(p.cli, "/foo", "hello")
+	require.NoError(t, err)
+
+	id := p.cli.nextID()
+	typ, data, err := p.cli.sendPacket(context.Background(), nil, &sshFxpOpendirPacket{
+		ID:   id,
+		Path: "/",
+	})
+	require.NoError(t, err)
+	require.Equal(t, fxp(sshFxpHandle), typ)
+	data, err = unmarshalSID(id, data)
+	require.NoError(t, err)
+	handle, _, err := unmarshalStringSafe(data)
+	require.NoError(t, err)
+
+	// READ and WRITE packets on a directory handle are dispatched via rwChan
+	// (the concurrent worker pool) and must be rejected without calling ListAt.
+	for _, pkt := range []idmarshaler{
+		&sshFxpReadPacket{ID: p.cli.nextID(), Handle: handle, Offset: 0, Len: 32},
+		&sshFxpWritePacket{ID: p.cli.nextID(), Handle: handle, Offset: 0, Length: 4, Data: []byte("data")},
+	} {
+		typ, data, err = p.cli.sendPacket(context.Background(), nil, pkt)
+		require.NoError(t, err)
+		require.Equal(t, fxp(sshFxpStatus), typ)
+		statusErr := unmarshalStatus(pkt.id(), data)
+		require.Error(t, statusErr)
+		assert.Contains(t, statusErr.Error(), "unexpected packet type for directory listing")
+	}
+
+	// Normal READDIR on the same handle still works and starts from offset 0.
+	typ, _, err = p.cli.sendPacket(context.Background(), nil, &sshFxpReaddirPacket{
+		ID:     p.cli.nextID(),
+		Handle: handle,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, fxp(sshFxpName), typ)
+
+	typ, _, err = p.cli.sendPacket(context.Background(), nil, &sshFxpClosePacket{
+		ID:     p.cli.nextID(),
+		Handle: handle,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, fxp(sshFxpStatus), typ)
+
+	checkRequestServerAllocator(t, p)
+}
