@@ -1,5 +1,5 @@
-//go:build aix || darwin || dragonfly || freebsd || (!android && linux) || netbsd || openbsd || solaris || js || zos
-// +build aix darwin dragonfly freebsd !android,linux netbsd openbsd solaris js zos
+//go:build !plan9 && !windows && !android
+// +build !plan9,!windows,!android
 
 package sftp
 
