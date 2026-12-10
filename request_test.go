@@ -214,8 +214,8 @@ func TestRequestInfoList(t *testing.T) {
 	if assert.True(t, ok) {
 		assert.Equal(t, hpkt.Handle, "1")
 	}
-	pkt = fakePacket{myid: 2}
-	request.call(handlers, pkt, nil, 0, defaultMaxTxPacket)
+	rpkt = request.call(handlers, &sshFxpReaddirPacket{ID: 2, Handle: "1"}, nil, 0, defaultMaxTxPacket)
+	assert.IsType(t, &sshFxpNamePacket{}, rpkt)
 }
 func TestRequestInfoReadlink(t *testing.T) {
 	handlers := newTestHandlers()
@@ -244,6 +244,29 @@ func TestOpendirHandleReuse(t *testing.T) {
 		hpkt := rpkt.(*sshFxpHandlePacket)
 		assert.Equal(t, hpkt.Handle, "1")
 	}
-	rpkt = request.call(handlers, pkt, nil, 0, defaultMaxTxPacket)
+	rpkt = request.call(handlers, &sshFxpReaddirPacket{ID: 3, Handle: "1"}, nil, 0, defaultMaxTxPacket)
+	assert.IsType(t, &sshFxpNamePacket{}, rpkt)
+}
+
+func TestRequestListRejectsNonReaddirPacket(t *testing.T) {
+	handlers := newTestHandlers()
+	request := testRequest("List")
+	request.handle = "1"
+	rpkt := request.opendir(handlers, fakePacket{myid: 1})
+	assert.IsType(t, &sshFxpHandlePacket{}, rpkt)
+
+	for _, pkt := range []requestPacket{
+		&sshFxpReadPacket{ID: 2, Handle: "1", Offset: 0, Len: 32},
+		&sshFxpWritePacket{ID: 3, Handle: "1", Offset: 0, Length: 4, Data: []byte("data")},
+	} {
+		rpkt = request.call(handlers, pkt, nil, 0, defaultMaxTxPacket)
+		spkt, ok := rpkt.(*sshFxpStatusPacket)
+		if assert.True(t, ok) {
+			assert.Equal(t, uint32(sshFxFailure), spkt.StatusError.Code)
+		}
+	}
+
+	// Ensure the lister state was not advanced by rejected packets.
+	rpkt = request.call(handlers, &sshFxpReaddirPacket{ID: 4, Handle: "1"}, nil, 0, defaultMaxTxPacket)
 	assert.IsType(t, &sshFxpNamePacket{}, rpkt)
 }
