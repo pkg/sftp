@@ -245,6 +245,16 @@ func TestRequestWriteEmpty(t *testing.T) {
 	checkRequestServerAllocator(t, p)
 }
 
+func TestRequestPermissionError(t *testing.T) {
+	p := clientRequestServerPair(t)
+	defer p.Close()
+	r := p.testHandler()
+	r.returnErr(os.ErrPermission)
+	err := p.cli.Mkdir("/foo")
+	r.returnErr(nil)
+	require.ErrorIs(t, err, os.ErrPermission)
+}
+
 func TestRequestFilename(t *testing.T) {
 	p := clientRequestServerPair(t)
 	defer p.Close()
