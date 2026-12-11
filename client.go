@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -460,10 +461,20 @@ func (c *Client) readdir(ctx context.Context, handle string, buf []os.FileInfo) 
 			if err != nil {
 				return nil, err
 			}
+			// Directory entries should never contain a path separator,
+			// and an empty name is not a name. OpenSSH's sftp client
+			// drops both, since they can be used to attack recursive
+			// operations, so do the same rather than trying to reduce
+			// such a name to something usable.
+			if filename == "" || strings.ContainsRune(filename, '/') {
+				continue
+			}
+
 			if filename == "." || filename == ".." {
 				continue
 			}
-			entries = append(entries, fileInfoFromStat(attr, path.Base(filename)))
+
+			entries = append(entries, fileInfoFromStat(attr, filename))
 		}
 		return entries, nil
 	case sshFxpStatus:
