@@ -2,6 +2,7 @@ package sftp
 
 import (
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -37,10 +38,17 @@ func Split(p string) (dir, file string) {
 // as in Match. The pattern may describe hierarchical names such as
 // /usr/*/bin/ed.
 //
+// The matches of each directory are returned in lexicographical order.
+//
 // Glob ignores file system errors such as I/O errors reading directories.
 // The only possible returned error is ErrBadPattern, when pattern
 // is malformed.
 func (c *Client) Glob(pattern string) (matches []string, err error) {
+	// Check pattern is well-formed.
+	if _, err := Match(pattern, ""); err != nil {
+		return nil, err
+	}
+
 	if !hasMeta(pattern) {
 		if _, err := c.Lstat(pattern); err != nil {
 			return nil, nil
@@ -99,19 +107,23 @@ func (c *Client) glob(dir, pattern string, matches []string) (m []string, e erro
 	if !fi.IsDir() {
 		return
 	}
-	names, err := c.ReadDir(dir)
+	infos, err := c.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	//sort.Strings(names)
+	names := make([]string, 0, len(infos))
+	for _, fi := range infos {
+		names = append(names, fi.Name())
+	}
+	slices.Sort(names)
 
 	for _, n := range names {
-		matched, err := Match(pattern, n.Name())
+		matched, err := Match(pattern, n)
 		if err != nil {
 			return m, err
 		}
 		if matched {
-			m = append(m, Join(dir, n.Name()))
+			m = append(m, Join(dir, n))
 		}
 	}
 	return
