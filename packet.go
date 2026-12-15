@@ -1397,6 +1397,13 @@ func (p *sshFxpExtendedPacket) UnmarshalBinary(b []byte) error {
 		return fmt.Errorf("packet type %v: %w", p.SpecificPacket, errUnknownExtendedPacket)
 	}
 
+	// Do not serve an extension that SetSFTPExtensions has turned off:
+	// the server no longer advertises it, so treat it as unknown.
+	if !isEnabledSFTPExtension(p.ExtendedRequest) {
+		p.SpecificPacket = nil
+		return fmt.Errorf("extension %q is disabled: %w", p.ExtendedRequest, errUnknownExtendedPacket)
+	}
+
 	return p.SpecificPacket.UnmarshalBinary(bOrig)
 }
 
