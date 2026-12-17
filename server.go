@@ -48,6 +48,7 @@ type Server struct {
 	openFilesLock sync.RWMutex
 	handleCount   int
 	workDir       string
+	pathTransform func(string) string
 	winRoot       bool
 	maxTxPacket   uint32
 }
@@ -160,6 +161,19 @@ func WithAllocator() ServerOption {
 func WithServerWorkingDirectory(workDir string) ServerOption {
 	return func(s *Server) error {
 		s.workDir = cleanPath(workDir)
+		return nil
+	}
+}
+
+// WithPathTransform sets a function that rewrites each path a client sends
+// before the Server maps it to a local path, for example to expand a leading
+// "~" to a home directory. The function gets and returns the path as the
+// client sent it, with forward slashes; a relative result is still resolved
+// against the working directory. Symlink targets are stored as sent and are
+// not passed to it.
+func WithPathTransform(transform func(path string) string) ServerOption {
+	return func(s *Server) error {
+		s.pathTransform = transform
 		return nil
 	}
 }
@@ -368,6 +382,10 @@ func handlePacket(s *Server, p orderedRequest) error {
 }
 
 func (s *Server) toLocalPath(p string) string {
+	if s.pathTransform != nil {
+		p = s.pathTransform(p)
+	}
+
 	if s.workDir != "" && !path.IsAbs(p) {
 		p = path.Join(s.workDir, p)
 	}
