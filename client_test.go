@@ -564,6 +564,28 @@ func dirReplies(batches [][]string, dropAtEnd bool) func(typ fxp, id uint32) (fx
 	}
 }
 
+// A server must not be able to return a name that steps out of the directory
+// being listed, so names containing a path separator are dropped outright.
+func TestClientReadDirSkipsSuspectNames(t *testing.T) {
+	names := []string{".", "..", "x/..", "x/.", "../..", "/", "", "file1"}
+
+	c := startScriptedClient(t, dirReplies([][]string{names}, false))
+	defer c.Close()
+
+	entries, err := c.ReadDir("/")
+	if err != nil {
+		t.Fatal("unexpected error:", err)
+	}
+
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.Name())
+	}
+	if !slices.Equal(got, []string{"file1"}) {
+		t.Fatalf(`entries = %q, want ["file1"]`, got)
+	}
+}
+
 func readdirNames(d *Dir, n int) ([]string, error) {
 	entries, err := d.Readdir(n)
 	var names []string
