@@ -138,6 +138,11 @@ func (s *packetManager) workerChan(runWorker func(chan orderedRequest),
 			s.incomingPacket(pkt)
 			// all non-RW use sequential cmdChan
 			cmdChan <- pkt
+			if _, ok := pkt.requestPacket.(*sshFxpClosePacket); ok {
+				// wait for the close to finish too, so that reads/writes
+				// sent after it do not run while the file is being closed
+				s.working.Wait()
+			}
 		}
 		close(rwChan)
 		close(cmdChan)

@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1201,4 +1202,94 @@ func TestRequestReadWriteOnDirHandle(t *testing.T) {
 	assert.Equal(t, fxp(sshFxpStatus), typ)
 
 	checkRequestServerAllocator(t, p)
+}
+
+// closeOverlapFile counts reads and writes that are running while Close runs.
+type closeOverlapFile struct {
+	closing    atomic.Bool
+	inIO       atomic.Int32
+	violations *atomic.Int32
+}
+
+func (f *closeOverlapFile) io() {
+	f.inIO.Add(1)
+	defer f.inIO.Add(-1)
+	time.Sleep(100 * time.Microsecond) // e.g. a disk or network write
+	if f.closing.Load() {
+		f.violations.Add(1)
+	}
+}
+
+func (f *closeOverlapFile) ReadAt(p []byte, off int64) (int, error) {
+	f.io()
+	return 0, io.EOF
+}
+
+func (f *closeOverlapFile) WriteAt(p []byte, off int64) (int, error) {
+	f.io()
+	return len(p), nil
+}
+
+func (f *closeOverlapFile) Close() error {
+	f.closing.Store(true)
+	if f.inIO.Load() > 0 {
+		f.violations.Add(1)
+	}
+	time.Sleep(time.Millisecond) // e.g. flushing an upload
+	return nil
+}
+
+type closeOverlapHandler struct {
+	violations atomic.Int32
+}
+
+func (h *closeOverlapHandler) Fileread(*Request) (io.ReaderAt, error) {
+	return &closeOverlapFile{violations: &h.violations}, nil
+}
+
+func (h *closeOverlapHandler) Filewrite(*Request) (io.WriterAt, error) {
+	return &closeOverlapFile{violations: &h.violations}, nil
+}
+
+// A client can pipeline READ/WRITE right behind a CLOSE on the same handle.
+// They must not run in the handler's reader/writer while its Close runs.
+func TestRequestServerPipelinedCloseReadWrite(t *testing.T) {
+	cliConn, svrConn := net.Pipe()
+	h := &closeOverlapHandler{}
+	handlers := InMemHandler()
+	handlers.FileGet = h
+	handlers.FilePut = h
+	server := NewRequestServer(svrConn, handlers)
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve() }()
+	go io.Copy(io.Discard, cliConn)
+
+	require.NoError(t, sendPacket(cliConn, &sshFxInitPacket{Version: sftpProtocolVersion}))
+	id := uint32(1)
+	for i := 1; i <= 50; i++ {
+		handle := strconv.Itoa(i)
+		write := i%2 == 0
+		pflags := uint32(sshFxfRead)
+		if write {
+			pflags = sshFxfWrite | sshFxfCreat
+		}
+		id++
+		require.NoError(t, sendPacket(cliConn, &sshFxpOpenPacket{ID: id, Path: "/foo", Pflags: pflags}))
+		id++
+		require.NoError(t, sendPacket(cliConn, &sshFxpClosePacket{ID: id, Handle: handle}))
+		for k := 0; k < 4; k++ {
+			id++
+			var err error
+			if write {
+				err = sendPacket(cliConn, &sshFxpWritePacket{ID: id, Handle: handle, Length: 1, Data: []byte("x")})
+			} else {
+				err = sendPacket(cliConn, &sshFxpReadPacket{ID: id, Handle: handle, Len: 16})
+			}
+			require.NoError(t, err)
+		}
+	}
+
+	cliConn.Close()
+	<-serveDone
+	assert.Zero(t, h.violations.Load(), "reads/writes that overlapped Close")
 }
