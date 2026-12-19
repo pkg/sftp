@@ -240,10 +240,25 @@ func getSupportedExtensionByName(extensionName string) (sshExtensionPair, error)
 	return sshExtensionPair{}, fmt.Errorf("unsupported extension: %s", extensionName)
 }
 
+// isEnabledSFTPExtension reports whether the server currently advertises the
+// named extension.
+func isEnabledSFTPExtension(name string) bool {
+	for _, ext := range sftpExtensions {
+		if ext.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // SetSFTPExtensions allows to customize the supported server extensions.
 // See the variable supportedSFTPExtensions for supported extensions.
 // This method accepts a slice of sshExtensionPair names for example 'hardlink@openssh.com'.
 // If an invalid extension is given an error will be returned and nothing will be changed
+// A server answers requests for an extension that is not in the list with
+// SSH_FX_OP_UNSUPPORTED, as it would for an unknown extension.
+// The list is shared by all servers, including running sessions: call
+// SetSFTPExtensions before starting any server.
 func SetSFTPExtensions(extensions ...string) error {
 	tempExtensions := []sshExtensionPair{}
 	for _, extension := range extensions {

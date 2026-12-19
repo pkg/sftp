@@ -406,6 +406,30 @@ func TestRequestRemove(t *testing.T) {
 	checkRequestServerAllocator(t, p)
 }
 
+func TestRequestServerRejectsDisabledExtensions(t *testing.T) {
+	disableSFTPExtensions(t, "statvfs@openssh.com")
+
+	p := clientRequestServerPair(t)
+	defer p.Close()
+
+	_, err := putTestFile(p.cli, "/foo", "hello")
+	require.NoError(t, err)
+
+	err = p.cli.Link("/foo", "/bar")
+	assertOpUnsupported(t, err)
+	err = p.cli.PosixRename("/foo", "/baz")
+	assertOpUnsupported(t, err)
+
+	r := p.testHandler()
+	_, err = r.fetch("/foo")
+	assert.NoError(t, err)
+	_, err = r.fetch("/bar")
+	assert.Equal(t, os.ErrNotExist, err)
+	_, err = r.fetch("/baz")
+	assert.Equal(t, os.ErrNotExist, err)
+	checkRequestServerAllocator(t, p)
+}
+
 func TestRequestRename(t *testing.T) {
 	p := clientRequestServerPair(t)
 	defer p.Close()

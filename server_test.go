@@ -96,6 +96,51 @@ func TestInvalidExtendedPacket(t *testing.T) {
 	checkServerAllocator(t, server)
 }
 
+// disableSFTPExtensions limits the advertised extensions for one test.
+func disableSFTPExtensions(t *testing.T, keep ...string) {
+	t.Helper()
+	require.NoError(t, SetSFTPExtensions(keep...))
+	t.Cleanup(func() { sftpExtensions = supportedSFTPExtensions })
+}
+
+func assertOpUnsupported(t *testing.T, err error) {
+	t.Helper()
+	var se *StatusError
+	if assert.ErrorAs(t, err, &se) {
+		assert.Equal(t, uint32(sshFxOPUnsupported), se.Code)
+	}
+}
+
+func TestServerRejectsDisabledExtensions(t *testing.T) {
+	disableSFTPExtensions(t, "statvfs@openssh.com")
+
+	client, server := clientServerPair(t)
+	defer client.Close()
+	defer server.Close()
+
+	_, ok := client.HasExtension("hardlink@openssh.com")
+	require.False(t, ok, "hardlink@openssh.com is still advertised")
+
+	dir := t.TempDir()
+	f, err := client.Create(path.Join(dir, "a"))
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	err = client.Link(path.Join(dir, "a"), path.Join(dir, "b"))
+	assertOpUnsupported(t, err)
+	_, err = os.Lstat(path.Join(dir, "b"))
+	assert.True(t, os.IsNotExist(err), "hardlink was created: %v", err)
+
+	err = client.PosixRename(path.Join(dir, "a"), path.Join(dir, "c"))
+	assertOpUnsupported(t, err)
+	_, err = os.Lstat(path.Join(dir, "a"))
+	assert.NoError(t, err, "file was renamed")
+
+	_, err = client.StatVFS(dir)
+	assert.NoError(t, err)
+	checkServerAllocator(t, server)
+}
+
 // test that server handles concurrent requests correctly
 func TestConcurrentRequests(t *testing.T) {
 	skipIfWindows(t)
