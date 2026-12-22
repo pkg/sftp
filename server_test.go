@@ -471,3 +471,26 @@ func TestServerDoesNotExecuteMalformedPacket(t *testing.T) {
 	_, err = os.Stat(dir)
 	assert.True(t, os.IsNotExist(err), "malformed mkdir was executed: %v", err)
 }
+
+// Ensure that SSH_FXP_RMDIR only removes directories, like rmdir(2) and OpenSSH.
+// SSH_FXP_REMOVE is the request that removes files.
+func TestRmdirDoesNotRemoveFile(t *testing.T) {
+	client, server := clientServerPair(t)
+	defer client.Close()
+	defer server.Close()
+
+	dir := t.TempDir()
+	file := path.Join(dir, "file")
+	require.NoError(t, os.WriteFile(file, []byte("content"), 0o644))
+
+	assert.Error(t, client.RemoveDirectory(file))
+	assert.FileExists(t, file)
+
+	// Removing an empty directory still works.
+	sub := path.Join(dir, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o755))
+	require.NoError(t, client.RemoveDirectory(sub))
+	assert.NoDirExists(t, sub)
+
+	checkServerAllocator(t, server)
+}

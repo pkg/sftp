@@ -280,7 +280,7 @@ func handlePacket(s *Server, p orderedRequest) error {
 			rpkt = statusFromError(p.ID, err)
 		}
 	case *sshFxpRmdirPacket:
-		err := os.Remove(s.toLocalPath(p.Path))
+		err := s.rmdir(s.toLocalPath(p.Path))
 		rpkt = statusFromError(p.ID, err)
 	case *sshFxpRemovePacket:
 		err := os.Remove(s.toLocalPath(p.Filename))
@@ -380,6 +380,19 @@ func handlePacket(s *Server, p orderedRequest) error {
 
 	s.pktMgr.readyPacket(s.pktMgr.newOrderedResponse(rpkt, orderID))
 	return nil
+}
+
+// rmdir removes the directory at path. Unlike os.Remove, it refuses to remove
+// anything that is not a directory, including a symlink to one, like rmdir(2).
+func (s *Server) rmdir(path string) error {
+	fi, err := s.lstat(path)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return &os.PathError{Op: "rmdir", Path: path, Err: syscall.ENOTDIR}
+	}
+	return os.Remove(path)
 }
 
 func (s *Server) toLocalPath(p string) string {
