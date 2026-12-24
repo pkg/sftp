@@ -7,11 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Table over open-flag combinations against the operations a handle can
-// receive, using the library's own client against InMemHandler().
-// A handle opened without WRITE must never write, whatever other
-// flags (APPEND/CREAT/TRUNC/EXCL) ride along; a READ|WRITE handle
-// must still work both ways.
+// A handle opened without WRITE must never write.
 func TestRequestOpenAccessModeTable(t *testing.T) {
 	cases := []struct {
 		name      string

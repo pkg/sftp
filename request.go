@@ -345,11 +345,7 @@ func (r *Request) open(h Handlers, pkt requestPacket) responsePacket {
 
 	id := pkt.id()
 
-	// The access mode is decided here, once, from READ and WRITE alone.
-	// APPEND, CREAT, TRUNC and EXCL never grant an access mode by
-	// themselves: on the plain Server (and on POSIX) an open needs READ
-	// or WRITE, APPEND only says where a write lands, and
-	// READ|APPEND is a read handle. See mayWrite.
+	// APPEND, CREAT, TRUNC and EXCL do not grant an access mode.
 	r.openRead = flags.Read
 	r.openWrite = flags.Write
 
@@ -375,13 +371,7 @@ func (r *Request) open(h Handlers, pkt requestPacket) responsePacket {
 		r.setWriterAt(wr)
 
 	case flags.Read:
-		// READ alone goes to Fileread whatever else rides along.
-		// CREAT and TRUNC are write effects, so they are cleared
-		// from the flags the read handler sees: a handler that
-		// converts flags to os.OpenFile flags, or (like the shipped
-		// InMemHandler) acts on TRUNC itself, must not be able to
-		// create or truncate through a read-only open. Writes on
-		// this handle are refused because it holds no writer.
+		// Clear CREAT and TRUNC so a read handler cannot create or truncate.
 		r.Flags &^= sshFxfCreat | sshFxfTrunc
 		r.Method = "Get"
 		rd, err := h.FileGet.Fileread(r)
@@ -402,9 +392,7 @@ func (r *Request) open(h Handlers, pkt requestPacket) responsePacket {
 	}
 }
 
-// mayWrite reports whether a packet that mutates the file may run on
-// the handle this request was opened with. It is the one place that
-// answers that question, for every operation on a handle.
+// mayWrite reports whether the handle was opened for writing.
 func (r *Request) mayWrite() bool {
 	return r.openWrite
 }
