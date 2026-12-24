@@ -151,6 +151,10 @@ type Request struct {
 	// attribute flags of an open, where Flags holds the pflags
 	attrFlags uint32
 
+	// access mode chosen at open time: whether this handle may read / write
+	openRead  bool
+	openWrite bool
+
 	// reader/writer/readdir from handlers
 	state
 
@@ -341,43 +345,54 @@ func (r *Request) open(h Handlers, pkt requestPacket) responsePacket {
 
 	id := pkt.id()
 
+	// The access mode is decided here, once, from READ and WRITE alone.
+	// APPEND, CREAT, TRUNC and EXCL never grant an access mode by
+	// themselves: on the plain Server (and on POSIX) an open needs READ
+	// or WRITE, APPEND only says where a write lands, and
+	// READ|APPEND is a read handle. See mayWrite.
+	r.openRead = flags.Read
+	r.openWrite = flags.Write
+
 	switch {
-	case flags.Write, flags.Append, flags.Creat, flags.Trunc:
-		if flags.Read {
-			if openFileWriter, ok := h.FilePut.(OpenFileWriter); ok {
-				r.Method = "Open"
-				rw, err := openFileWriter.OpenFile(r)
-				if err != nil {
-					return statusFromError(id, err)
-				}
-
-				r.setWriterAtReaderAt(rw)
-
-				return &sshFxpHandlePacket{
-					ID:     id,
-					Handle: r.handle,
-				}
+	case flags.Read && flags.Write:
+		if openFileWriter, ok := h.FilePut.(OpenFileWriter); ok {
+			r.Method = "Open"
+			rw, err := openFileWriter.OpenFile(r)
+			if err != nil {
+				return statusFromError(id, err)
 			}
+			r.setWriterAtReaderAt(rw)
+			return &sshFxpHandlePacket{ID: id, Handle: r.handle}
 		}
-
+		// No combined handler: fall through to the write handle, as before.
+		fallthrough
+	case flags.Write:
 		r.Method = "Put"
 		wr, err := h.FilePut.Filewrite(r)
 		if err != nil {
 			return statusFromError(id, err)
 		}
-
 		r.setWriterAt(wr)
 
 	case flags.Read:
+		// READ alone goes to Fileread whatever else rides along.
+		// CREAT and TRUNC are write effects, so they are cleared
+		// from the flags the read handler sees: a handler that
+		// converts flags to os.OpenFile flags, or (like the shipped
+		// InMemHandler) acts on TRUNC itself, must not be able to
+		// create or truncate through a read-only open. Writes on
+		// this handle are refused because it holds no writer.
+		r.Flags &^= sshFxfCreat | sshFxfTrunc
 		r.Method = "Get"
 		rd, err := h.FileGet.Fileread(r)
 		if err != nil {
 			return statusFromError(id, err)
 		}
-
 		r.setReaderAt(rd)
 
 	default:
+		// Neither READ nor WRITE (e.g. APPEND, CREAT or TRUNC alone):
+		// the plain Server answers EINVAL to the same flags.
 		return statusFromError(id, errors.New("bad file flags"))
 	}
 
@@ -385,6 +400,13 @@ func (r *Request) open(h Handlers, pkt requestPacket) responsePacket {
 		ID:     id,
 		Handle: r.handle,
 	}
+}
+
+// mayWrite reports whether a packet that mutates the file may run on
+// the handle this request was opened with. It is the one place that
+// answers that question, for every operation on a handle.
+func (r *Request) mayWrite() bool {
+	return r.openWrite
 }
 
 func (r *Request) opendir(h Handlers, pkt requestPacket) responsePacket {
