@@ -151,6 +151,10 @@ type Request struct {
 	// attribute flags of an open, where Flags holds the pflags
 	attrFlags uint32
 
+	// access mode chosen at open time: whether this handle may read / write
+	openRead  bool
+	openWrite bool
+
 	// reader/writer/readdir from handlers
 	state
 
@@ -341,43 +345,44 @@ func (r *Request) open(h Handlers, pkt requestPacket) responsePacket {
 
 	id := pkt.id()
 
+	// APPEND, CREAT, TRUNC and EXCL do not grant an access mode.
+	r.openRead = flags.Read
+	r.openWrite = flags.Write
+
 	switch {
-	case flags.Write, flags.Append, flags.Creat, flags.Trunc:
-		if flags.Read {
-			if openFileWriter, ok := h.FilePut.(OpenFileWriter); ok {
-				r.Method = "Open"
-				rw, err := openFileWriter.OpenFile(r)
-				if err != nil {
-					return statusFromError(id, err)
-				}
-
-				r.setWriterAtReaderAt(rw)
-
-				return &sshFxpHandlePacket{
-					ID:     id,
-					Handle: r.handle,
-				}
+	case flags.Read && flags.Write:
+		if openFileWriter, ok := h.FilePut.(OpenFileWriter); ok {
+			r.Method = "Open"
+			rw, err := openFileWriter.OpenFile(r)
+			if err != nil {
+				return statusFromError(id, err)
 			}
+			r.setWriterAtReaderAt(rw)
+			return &sshFxpHandlePacket{ID: id, Handle: r.handle}
 		}
-
+		// No combined handler: fall through to the write handle, as before.
+		fallthrough
+	case flags.Write:
 		r.Method = "Put"
 		wr, err := h.FilePut.Filewrite(r)
 		if err != nil {
 			return statusFromError(id, err)
 		}
-
 		r.setWriterAt(wr)
 
 	case flags.Read:
+		// Clear CREAT and TRUNC so a read handler cannot create or truncate.
+		r.Flags &^= sshFxfCreat | sshFxfTrunc
 		r.Method = "Get"
 		rd, err := h.FileGet.Fileread(r)
 		if err != nil {
 			return statusFromError(id, err)
 		}
-
 		r.setReaderAt(rd)
 
 	default:
+		// Neither READ nor WRITE (e.g. APPEND, CREAT or TRUNC alone):
+		// the plain Server answers EINVAL to the same flags.
 		return statusFromError(id, errors.New("bad file flags"))
 	}
 
@@ -385,6 +390,11 @@ func (r *Request) open(h Handlers, pkt requestPacket) responsePacket {
 		ID:     id,
 		Handle: r.handle,
 	}
+}
+
+// mayWrite reports whether the handle was opened for writing.
+func (r *Request) mayWrite() bool {
+	return r.openWrite
 }
 
 func (r *Request) opendir(h Handlers, pkt requestPacket) responsePacket {
