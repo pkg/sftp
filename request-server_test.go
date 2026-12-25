@@ -164,6 +164,97 @@ func TestRequestCacheState(t *testing.T) {
 	checkRequestServerAllocator(t, p)
 }
 
+type requestContextHandler struct {
+	*root
+	record func(*Request)
+}
+
+func (h *requestContextHandler) Filelist(r *Request) (ListerAt, error) {
+	h.record(r)
+	return h.root.Filelist(r)
+}
+
+func (h *requestContextHandler) Filecmd(r *Request) error {
+	h.record(r)
+	return h.root.Filecmd(r)
+}
+
+func (h *requestContextHandler) PosixRename(r *Request) error {
+	h.record(r)
+	return h.root.PosixRename(r)
+}
+
+func (h *requestContextHandler) StatVFS(r *Request) (*StatVFS, error) {
+	h.record(r)
+	return &StatVFS{}, nil
+}
+
+func assertRequestCanceled(t *testing.T, ctx context.Context) {
+	t.Helper()
+	require.NotNil(t, ctx.Done(), "ctx.Done() == nil")
+	// The worker closes the request before queuing the reply.
+	select {
+	case <-ctx.Done():
+		assert.Equal(t, context.Canceled, ctx.Err())
+	default:
+		t.Error("request context still active after reply")
+	}
+}
+
+func TestRequestContext(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		fallback bool
+		call     func(*Client, *File) error
+	}{
+		{"Fstat", false, func(_ *Client, f *File) error { _, err := f.Stat(); return err }},
+		{"Fsetstat", false, func(_ *Client, f *File) error { return f.Truncate(2) }},
+		{"PosixRename", false, func(c *Client, _ *File) error { return c.PosixRename("foo", "bar") }},
+		{"PosixRenameFallback", true, func(c *Client, _ *File) error { return c.PosixRename("foo", "bar") }},
+		{"StatVFS", false, func(c *Client, _ *File) error { _, err := c.StatVFS("foo"); return err }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seen := make(chan context.Context, 1)
+			handlers := InMemHandler()
+			h := &requestContextHandler{
+				root: handlers.FileGet.(*root),
+				record: func(r *Request) {
+					ctx := r.Context()
+					assert.NoError(t, ctx.Err())
+					select {
+					case seen <- ctx:
+					default:
+						t.Error("handler called more than once")
+					}
+				},
+			}
+			handlers.FileList = h
+			handlers.FileCmd = h
+			if tc.fallback {
+				handlers.FileCmd = struct{ FileCmder }{h}
+			}
+			p := clientRequestServerPairWithHandlers(t, handlers)
+			defer p.Close()
+
+			file, err := p.cli.Create("foo")
+			require.NoError(t, err)
+			open, ok := p.svr.getRequest(file.handle)
+			require.True(t, ok)
+			openCtx := open.Context()
+			require.NotNil(t, openCtx.Done())
+
+			require.NoError(t, tc.call(p.cli, file))
+			require.Len(t, seen, 1, "handler was not called")
+			assertRequestCanceled(t, <-seen)
+			assert.NoError(t, openCtx.Err())
+
+			require.NoError(t, file.Close())
+			assertRequestCanceled(t, openCtx)
+			checkRequestServerAllocator(t, p)
+		})
+	}
+}
+
 func putTestFile(cli *Client, path, content string) (int, error) {
 	w, err := cli.Create(path)
 	if err != nil {
