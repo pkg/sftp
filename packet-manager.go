@@ -2,6 +2,8 @@ package sftp
 
 import (
 	"encoding"
+	"math"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -20,6 +22,42 @@ type packetManager struct {
 	packetCount uint32
 	// it is not nil if the allocator is enabled
 	alloc *allocator
+	// reads and writes handed to the workers and not answered yet
+	transfersMu sync.Mutex
+	transfers   []transfer
+}
+
+// transfer is the byte range a READ or a WRITE works on.
+type transfer struct {
+	orderID uint32
+	handle  string
+	start   uint64
+	end     uint64
+	write   bool
+}
+
+// newTransfer returns the range of pkt, false if it is not a READ or a WRITE.
+func newTransfer(pkt orderedRequest) (transfer, bool) {
+	t := transfer{orderID: pkt.orderID()}
+	var length uint32
+	switch p := pkt.requestPacket.(type) {
+	case *sshFxpReadPacket:
+		t.handle, t.start, length = p.Handle, p.Offset, p.Len
+	case *sshFxpWritePacket:
+		t.handle, t.start, length, t.write = p.Handle, p.Offset, p.Length, true
+	default:
+		return t, false
+	}
+	t.end = t.start + uint64(length)
+	// Defensive: the sum overflows only for an offset no file can reach.
+	if t.end < t.start {
+		t.end = math.MaxUint64
+	}
+	return t, true
+}
+
+func (t transfer) conflictsWith(o transfer) bool {
+	return t.start < o.end && o.start < t.end && (t.write || o.write) && t.handle == o.handle
 }
 
 type packetSender interface {
@@ -97,7 +135,41 @@ func (s *packetManager) incomingPacket(pkt orderedRequest) {
 // register outgoing packets as being ready
 func (s *packetManager) readyPacket(pkt orderedResponse) {
 	s.responses <- pkt
+	s.removeTransfer(pkt.orderID())
 	s.working.Done()
+}
+
+// conflicts reports whether t conflicts with a transfer handed to the workers
+// and not answered yet.
+func (s *packetManager) conflicts(t transfer) bool {
+	s.transfersMu.Lock()
+	defer s.transfersMu.Unlock()
+
+	return slices.ContainsFunc(s.transfers, t.conflictsWith)
+}
+
+// addTransfer registers t as handed to the workers.
+func (s *packetManager) addTransfer(t transfer) {
+	s.transfersMu.Lock()
+	defer s.transfersMu.Unlock()
+
+	s.transfers = append(s.transfers, t)
+}
+
+// removeTransfer forgets the transfer with the given order id, if any.
+func (s *packetManager) removeTransfer(orderID uint32) {
+	s.transfersMu.Lock()
+	defer s.transfersMu.Unlock()
+
+	for i := range s.transfers {
+		if s.transfers[i].orderID == orderID {
+			last := len(s.transfers) - 1
+			s.transfers[i] = s.transfers[last]
+			s.transfers[last] = transfer{}
+			s.transfers = s.transfers[:last]
+			return
+		}
+	}
 }
 
 // shut down packetManager controller
@@ -124,20 +196,33 @@ func (s *packetManager) workerChan(runWorker func(chan orderedRequest),
 
 	pktChan := make(chan orderedRequest, SftpServerWorkerCount)
 	go func() {
+		// transferring is true if the last request handed to the workers is a
+		// READ or a WRITE.
+		var transferring bool
 		for pkt := range pktChan {
-			switch pkt.requestPacket.(type) {
-			case *sshFxpReadPacket, *sshFxpWritePacket:
+			t, isTransfer := newTransfer(pkt)
+			// Reads and writes wait for any other request received before
+			// them, and any other request waits for them: a FSTAT sees the
+			// writes, a CLOSE does not run while they use the handle.
+			// incomingPacket() call must occur after the waits.
+			if isTransfer != transferring {
+				s.working.Wait()
+				transferring = isTransfer
+			}
+			if !isTransfer {
 				s.incomingPacket(pkt)
-				rwChan <- pkt
+				// all non-RW use sequential cmdChan
+				cmdChan <- pkt
 				continue
-			case *sshFxpClosePacket:
-				// wait for reads/writes to finish when file is closed
-				// incomingPacket() call must occur after this
+			}
+			// Reads and writes run in parallel. The ones that overlap on the
+			// same handle, unless both read, run in the order they are received.
+			if s.conflicts(t) {
 				s.working.Wait()
 			}
+			s.addTransfer(t)
 			s.incomingPacket(pkt)
-			// all non-RW use sequential cmdChan
-			cmdChan <- pkt
+			rwChan <- pkt
 		}
 		close(rwChan)
 		close(cmdChan)

@@ -1,6 +1,7 @@
 package sftp
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -1146,6 +1147,116 @@ func TestRequestServerPipelinedOpenRead(t *testing.T) {
 		}
 		// handles start at "1", so the i-th OPEN/OPENDIR gets handle i+1
 		require.NoError(t, sendPacket(cliConn, &sshFxpReadPacket{ID: 2*i + 1, Handle: strconv.Itoa(int(i) + 1), Len: 16}))
+	}
+
+	cliConn.Close()
+	<-serveDone
+}
+
+func TestRequestServerPipelinedRequestsOrder(t *testing.T) {
+	cliConn, svrConn := net.Pipe()
+	server := NewRequestServer(svrConn, InMemHandler())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve() }()
+
+	type request interface {
+		id() uint32
+		MarshalBinary() ([]byte, error)
+	}
+	type reply struct {
+		typ  fxp
+		data []byte
+	}
+	var lastID uint32
+	nextID := func() uint32 {
+		lastID++
+		return lastID
+	}
+	// pipeline sends the requests without waiting for the replies and returns
+	// the replies, which come in the order of the requests.
+	pipeline := func(pkts ...request) []reply {
+		sent := make(chan error, 1)
+		go func() {
+			for _, pkt := range pkts {
+				if err := sendPacket(cliConn, pkt); err != nil {
+					sent <- err
+					return
+				}
+			}
+			sent <- nil
+		}()
+		replies := make([]reply, 0, len(pkts))
+		for _, pkt := range pkts {
+			typ, data, err := recvPacket(cliConn, nil, 0)
+			require.NoError(t, err)
+			id, data := unmarshalUint32(data)
+			require.Equal(t, pkt.id(), id)
+			replies = append(replies, reply{typ: typ, data: data})
+		}
+		require.NoError(t, <-sent)
+		return replies
+	}
+	size := func(r reply) uint64 {
+		require.Equal(t, fxp(sshFxpAttrs), r.typ)
+		attrs, _, err := unmarshalAttrs(r.data)
+		require.NoError(t, err)
+		return attrs.Size
+	}
+	data := func(r reply) []byte {
+		require.Equal(t, fxp(sshFxpData), r.typ)
+		_, b := unmarshalUint32(r.data)
+		return b
+	}
+
+	go func() { _ = sendPacket(cliConn, &sshFxInitPacket{Version: sftpProtocolVersion}) }()
+	typ, _, err := recvPacket(cliConn, nil, 0)
+	require.NoError(t, err)
+	require.Equal(t, fxp(sshFxpVersion), typ)
+
+	const chunk = 512
+	a, b := bytes.Repeat([]byte("a"), chunk), bytes.Repeat([]byte("b"), chunk)
+	for i := range 50 {
+		open := pipeline(&sshFxpOpenPacket{
+			ID: nextID(), Path: fmt.Sprintf("/order-%d", i), Pflags: sshFxfRead | sshFxfWrite | sshFxfCreat,
+		})[0]
+		require.Equal(t, fxp(sshFxpHandle), open.typ)
+		handle, _ := unmarshalString(open.data)
+		write := func(offset uint64, p []byte) request {
+			return &sshFxpWritePacket{ID: nextID(), Handle: handle, Offset: offset, Length: uint32(len(p)), Data: p}
+		}
+		read := func(offset uint64) request {
+			return &sshFxpReadPacket{ID: nextID(), Handle: handle, Offset: offset, Len: chunk}
+		}
+		fstat := func() request {
+			return &sshFxpFstatPacket{ID: nextID(), Handle: handle}
+		}
+
+		// a read sees the write sent before it
+		replies := pipeline(write(0, a), read(0))
+		require.Equal(t, a, data(replies[1]), "iteration %d", i)
+		// the last of two writes to the same range is the one that remains
+		replies = pipeline(write(0, a), write(0, b), read(0))
+		require.Equal(t, b, data(replies[2]), "iteration %d", i)
+		// a stat sees the writes sent before it
+		var pkts []request
+		for n := range 8 {
+			pkts = append(pkts, write(uint64(n*chunk), a))
+		}
+		replies = pipeline(append(pkts, fstat())...)
+		require.Equal(t, uint64(8*chunk), size(replies[8]), "iteration %d", i)
+		// a truncate applies to the writes sent before it, not to the ones after it
+		pkts = pkts[:0]
+		for n := range 8 {
+			pkts = append(pkts, write(uint64((8+n)*chunk), a))
+		}
+		pkts = append(pkts, &sshFxpFsetstatPacket{
+			ID: nextID(), Handle: handle, Flags: sshFileXferAttrSize, Attrs: uint64(10),
+		})
+		replies = pipeline(append(pkts, write(10, a[:5]), fstat())...)
+		require.Equal(t, uint64(15), size(replies[10]), "iteration %d", i)
+
+		closed := pipeline(&sshFxpClosePacket{ID: nextID(), Handle: handle})[0]
+		require.Equal(t, fxp(sshFxpStatus), closed.typ)
 	}
 
 	cliConn.Close()
