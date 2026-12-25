@@ -2,6 +2,7 @@ package sftp
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kr/fs"
@@ -300,7 +302,8 @@ func readRequest(r io.Reader) (typ fxp, id uint32, ok bool) {
 // io.Pipes. After answering the SSH_FXP_INIT/VERSION handshake, the server
 // replies to each request by calling reply(typ, id); reply returns the response
 // packet type and body (which must begin with the echoed id). Returning
-// ok==false stops the server.
+// ok==false stops the server. Returning (0, nil, true) reads the next request
+// without replying.
 func startScriptedClient(t *testing.T, reply func(typ fxp, id uint32) (fxp, []byte, bool), opts ...ClientOption) *Client {
 	t.Helper()
 
@@ -321,6 +324,9 @@ func startScriptedClient(t *testing.T, reply func(typ fxp, id uint32) (fxp, []by
 			rtyp, body, ok := reply(typ, id)
 			if !ok {
 				return
+			}
+			if rtyp == 0 {
+				continue
 			}
 			if _, err := sw.Write(frameReply(rtyp, body)); err != nil {
 				return
@@ -562,6 +568,113 @@ func dirReplies(batches [][]string, dropAtEnd bool) func(typ fxp, id uint32) (fx
 			return 0, nil, false
 		}
 	}
+}
+
+// Issue #728: a missing CLOSE reply must not keep ReadDirContext blocked.
+func TestClientReadDirContextTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stallRead int // unanswered READDIR request, or zero to stall only CLOSE
+		want      []string
+		wantErr   error
+	}{
+		{"first READDIR", 1, nil, context.DeadlineExceeded},
+		{"second READDIR", 2, []string{"a", "b"}, context.DeadlineExceeded},
+		{"CLOSE after EOF", 0, []string{"a", "b"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reply := dirReplies([][]string{{"a", "b"}}, false)
+				var reads, closes int
+				c := startScriptedClient(t, func(typ fxp, id uint32) (fxp, []byte, bool) {
+					switch typ {
+					case sshFxpReaddir:
+						reads++
+						if reads == tc.stallRead {
+							return 0, nil, true // keep reading so CLOSE can be sent
+						}
+					case sshFxpClose:
+						closes++
+						return 0, nil, true
+					}
+					return reply(typ, id)
+				})
+
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				guard := time.AfterFunc(2*time.Second, func() {
+					t.Error("ReadDirContext still blocked after the deadline")
+					c.Close()
+				})
+				defer guard.Stop()
+
+				entries, err := c.ReadDirContext(ctx, "/")
+				if ctx.Err() == nil {
+					t.Error("ReadDirContext returned before the deadline")
+				}
+				if err := c.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if closes != 1 {
+					t.Errorf("server got %d CLOSE requests, want 1", closes)
+				}
+				var got []string
+				for _, e := range entries {
+					got = append(got, e.Name())
+				}
+				if !slices.Equal(got, tc.want) || err != tc.wantErr {
+					t.Fatalf("ReadDirContext = %v, %v, want %v, %v", got, err, tc.want, tc.wantErr)
+				}
+			})
+		})
+	}
+}
+
+func TestClientReadDirContextLateReplies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		returned := make(chan struct{})
+		reply := dirReplies([][]string{{"a"}}, false)
+		var reads, closes int
+		c := startScriptedClient(t, func(typ fxp, id uint32) (fxp, []byte, bool) {
+			switch typ {
+			case sshFxpReaddir:
+				reads++
+				if reads == 2 {
+					cancel()
+					// Let the client abandon READDIR before replying with EOF.
+					synctest.Wait()
+				}
+			case sshFxpClose:
+				closes++
+				select {
+				case <-returned:
+				case <-time.After(2 * time.Second):
+					t.Error("ReadDirContext still waiting for CLOSE after cancellation")
+				}
+			}
+			return reply(typ, id)
+		}, ForceSingleFile())
+		defer c.Close()
+
+		entries, err := c.ReadDirContext(ctx, "/")
+		if c.singleFileOpen.Load() {
+			t.Error("ReadDirContext did not release the open slot before returning")
+		}
+		close(returned)
+		if err != context.Canceled || len(entries) != 1 || entries[0].Name() != "a" {
+			t.Fatalf("ReadDirContext = %v, %v, want [a], context.Canceled", entries, err)
+		}
+
+		// The same handle can be reused and both late replies must be accepted.
+		if _, err := c.ReadDir("/"); err != nil {
+			t.Fatal(err)
+		}
+		if closes != 2 {
+			t.Errorf("server got %d CLOSE requests, want 2", closes)
+		}
+	})
 }
 
 // A server must not be able to return a name that steps out of the directory

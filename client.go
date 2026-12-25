@@ -409,7 +409,7 @@ func (c *Client) ReadDirContext(ctx context.Context, p string) ([]os.FileInfo, e
 	if err != nil {
 		return nil, err
 	}
-	defer d.Close()
+	defer d.closeContext(ctx)
 
 	return d.ReaddirContext(ctx, 0)
 }
@@ -519,6 +519,10 @@ func (c *Client) OpenDir(p string) (*Dir, error) {
 // Close closes the Dir, rendering it unusable for reading.
 // Close will return an error if it has already been called.
 func (d *Dir) Close() error {
+	return d.closeContext(context.Background())
+}
+
+func (d *Dir) closeContext(ctx context.Context) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
@@ -529,7 +533,7 @@ func (d *Dir) Close() error {
 	d.entries = nil
 	d.pos = 0
 
-	return d.c.close(d.handle)
+	return d.c.closeContext(ctx, d.handle)
 }
 
 // Readdir calls ReaddirContext with the background context.
@@ -868,17 +872,23 @@ func (c *Client) open(path string, pflags uint32) (file *File, err error) {
 	}
 }
 
-// close closes a handle handle previously returned in the response
+// close closes a handle previously returned in the response
 // to SSH_FXP_OPEN or SSH_FXP_OPENDIR. The handle becomes invalid
 // immediately after this request has been sent.
 func (c *Client) close(handle string) error {
+	return c.closeContext(context.Background(), handle)
+}
+
+// closeContext sends CLOSE even if ctx is already canceled. The context
+// only limits how long we wait for the reply.
+func (c *Client) closeContext(ctx context.Context, handle string) error {
 	// Forget the handle before sending the request: the handle's state is
 	// unspecified after a close error, and the server may already have reused it.
 	c.removeHandle(handle)
 	defer c.singleFileOpen.Store(false)
 
 	id := c.nextID()
-	typ, data, err := c.sendPacket(context.Background(), nil, &sshFxpClosePacket{
+	typ, data, err := c.sendPacket(ctx, nil, &sshFxpClosePacket{
 		ID:     id,
 		Handle: handle,
 	})
