@@ -2,6 +2,7 @@ package sftp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -164,93 +165,152 @@ func TestRequestCacheState(t *testing.T) {
 	checkRequestServerAllocator(t, p)
 }
 
-type requestContextHandler struct {
-	*root
-	record func(*Request)
+type discardFileWriter struct{}
+
+func (w discardFileWriter) Filewrite(*Request) (io.WriterAt, error) {
+	return w, nil
 }
 
-func (h *requestContextHandler) Filelist(r *Request) (ListerAt, error) {
-	h.record(r)
-	return h.root.Filelist(r)
+func (discardFileWriter) WriteAt(p []byte, _ int64) (int, error) {
+	return len(p), nil
 }
 
-func (h *requestContextHandler) Filecmd(r *Request) error {
-	h.record(r)
-	return h.root.Filecmd(r)
+type contextFileLister func(*Request)
+
+func (record contextFileLister) Filelist(r *Request) (ListerAt, error) {
+	record(r)
+	return listerat{fileInfoFromStat(&FileStat{}, "foo")}, nil
 }
 
-func (h *requestContextHandler) PosixRename(r *Request) error {
-	h.record(r)
-	return h.root.PosixRename(r)
+type contextFileCmder func(*Request)
+
+func (record contextFileCmder) Filecmd(r *Request) error {
+	record(r)
+	return nil
 }
 
-func (h *requestContextHandler) StatVFS(r *Request) (*StatVFS, error) {
-	h.record(r)
+type contextPosixRenamer func(*Request)
+
+func (contextPosixRenamer) Filecmd(*Request) error {
+	panic("unexpected Filecmd instead of PosixRename")
+}
+
+func (record contextPosixRenamer) PosixRename(r *Request) error {
+	record(r)
+	return nil
+}
+
+type contextStatVFS func(*Request)
+
+func (contextStatVFS) Filecmd(*Request) error {
+	panic("unexpected Filecmd instead of StatVFS")
+}
+
+func (record contextStatVFS) StatVFS(r *Request) (*StatVFS, error) {
+	record(r)
 	return &StatVFS{}, nil
-}
-
-func assertRequestCanceled(t *testing.T, ctx context.Context) {
-	t.Helper()
-	require.NotNil(t, ctx.Done(), "ctx.Done() == nil")
-	// The worker closes the request before queuing the reply.
-	select {
-	case <-ctx.Done():
-		assert.Equal(t, context.Canceled, ctx.Err())
-	default:
-		t.Error("request context still active after reply")
-	}
 }
 
 func TestRequestContext(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		fallback bool
+		handlers func(record func(*Request)) Handlers
 		call     func(*Client, *File) error
 	}{
-		{"Fstat", false, func(_ *Client, f *File) error { _, err := f.Stat(); return err }},
-		{"Fsetstat", false, func(_ *Client, f *File) error { return f.Truncate(2) }},
-		{"PosixRename", false, func(c *Client, _ *File) error { return c.PosixRename("foo", "bar") }},
-		{"PosixRenameFallback", true, func(c *Client, _ *File) error { return c.PosixRename("foo", "bar") }},
-		{"StatVFS", false, func(c *Client, _ *File) error { _, err := c.StatVFS("foo"); return err }},
+		{
+			"Fstat",
+			func(record func(*Request)) Handlers {
+				return Handlers{FilePut: discardFileWriter{}, FileList: contextFileLister(record)}
+			},
+			func(_ *Client, f *File) error {
+				_, err := f.Stat()
+				return err
+			},
+		},
+		{
+			"Fsetstat",
+			func(record func(*Request)) Handlers {
+				return Handlers{FilePut: discardFileWriter{}, FileCmd: contextFileCmder(record)}
+			},
+			func(_ *Client, f *File) error { return f.Truncate(2) },
+		},
+		{
+			"PosixRename",
+			func(record func(*Request)) Handlers {
+				return Handlers{FileCmd: contextPosixRenamer(record)}
+			},
+			func(c *Client, _ *File) error { return c.PosixRename("foo", "bar") },
+		},
+		{
+			"PosixRenameFallback",
+			func(record func(*Request)) Handlers {
+				return Handlers{FileCmd: contextFileCmder(record)}
+			},
+			func(c *Client, _ *File) error { return c.PosixRename("foo", "bar") },
+		},
+		{
+			"StatVFS",
+			func(record func(*Request)) Handlers {
+				return Handlers{FileCmd: contextStatVFS(record)}
+			},
+			func(c *Client, _ *File) error {
+				_, err := c.StatVFS("foo")
+				return err
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			seen := make(chan context.Context, 1)
-			handlers := InMemHandler()
-			h := &requestContextHandler{
-				root: handlers.FileGet.(*root),
-				record: func(r *Request) {
-					ctx := r.Context()
-					assert.NoError(t, ctx.Err())
-					select {
-					case seen <- ctx:
-					default:
-						t.Error("handler called more than once")
-					}
-				},
-			}
-			handlers.FileList = h
-			handlers.FileCmd = h
-			if tc.fallback {
-				handlers.FileCmd = struct{ FileCmder }{h}
-			}
+			handlers := tc.handlers(func(r *Request) {
+				if err := r.Context().Err(); err != nil {
+					t.Errorf("request context already done: %v", err)
+				}
+				select {
+				case seen <- r.Context():
+				default:
+					t.Error("handler called more than once")
+				}
+			})
 			p := clientRequestServerPairWithHandlers(t, handlers)
 			defer p.Close()
+			defer checkRequestServerAllocator(t, p)
 
-			file, err := p.cli.Create("foo")
-			require.NoError(t, err)
-			open, ok := p.svr.getRequest(file.handle)
-			require.True(t, ok)
-			openCtx := open.Context()
-			require.NotNil(t, openCtx.Done())
+			var file *File
+			if handlers.FilePut != nil {
+				var err error
+				file, err = p.cli.Create("foo")
+				if err != nil {
+					t.Fatal(err)
+				}
+				open, ok := p.svr.getRequest(file.handle)
+				if !ok {
+					t.Fatal("could not get request")
+				}
+				ctx := open.Context()
+				defer func() {
+					if err := ctx.Err(); err != nil {
+						t.Errorf("open file context already done: %v", err)
+					}
+					if err := file.Close(); err != nil {
+						t.Fatal(err)
+					}
+					if !errors.Is(ctx.Err(), context.Canceled) {
+						t.Error("open file context still active after close")
+					}
+				}()
+			}
 
-			require.NoError(t, tc.call(p.cli, file))
-			require.Len(t, seen, 1, "handler was not called")
-			assertRequestCanceled(t, <-seen)
-			assert.NoError(t, openCtx.Err())
-
-			require.NoError(t, file.Close())
-			assertRequestCanceled(t, openCtx)
-			checkRequestServerAllocator(t, p)
+			if err := tc.call(p.cli, file); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case reqCtx := <-seen:
+				if !errors.Is(reqCtx.Err(), context.Canceled) {
+					t.Error("request context still active after reply")
+				}
+			default:
+				t.Fatal("handler was not called")
+			}
 		})
 	}
 }
