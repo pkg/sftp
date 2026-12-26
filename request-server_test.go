@@ -2,6 +2,7 @@ package sftp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -162,6 +163,156 @@ func TestRequestCacheState(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, p.svr.openRequests, 0)
 	checkRequestServerAllocator(t, p)
+}
+
+type discardFileWriter struct{}
+
+func (w discardFileWriter) Filewrite(*Request) (io.WriterAt, error) {
+	return w, nil
+}
+
+func (discardFileWriter) WriteAt(p []byte, _ int64) (int, error) {
+	return len(p), nil
+}
+
+type contextFileLister func(*Request)
+
+func (record contextFileLister) Filelist(r *Request) (ListerAt, error) {
+	record(r)
+	return listerat{fileInfoFromStat(&FileStat{}, "foo")}, nil
+}
+
+type contextFileCmder func(*Request)
+
+func (record contextFileCmder) Filecmd(r *Request) error {
+	record(r)
+	return nil
+}
+
+type contextPosixRenamer func(*Request)
+
+func (contextPosixRenamer) Filecmd(*Request) error {
+	panic("unexpected Filecmd instead of PosixRename")
+}
+
+func (record contextPosixRenamer) PosixRename(r *Request) error {
+	record(r)
+	return nil
+}
+
+type contextStatVFS func(*Request)
+
+func (contextStatVFS) Filecmd(*Request) error {
+	panic("unexpected Filecmd instead of StatVFS")
+}
+
+func (record contextStatVFS) StatVFS(r *Request) (*StatVFS, error) {
+	record(r)
+	return &StatVFS{}, nil
+}
+
+func TestRequestContext(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		handlers func(record func(*Request)) Handlers
+		call     func(*Client, *File) error
+	}{
+		{
+			"Fstat",
+			func(record func(*Request)) Handlers {
+				return Handlers{FilePut: discardFileWriter{}, FileList: contextFileLister(record)}
+			},
+			func(_ *Client, f *File) error {
+				_, err := f.Stat()
+				return err
+			},
+		},
+		{
+			"Fsetstat",
+			func(record func(*Request)) Handlers {
+				return Handlers{FilePut: discardFileWriter{}, FileCmd: contextFileCmder(record)}
+			},
+			func(_ *Client, f *File) error { return f.Truncate(2) },
+		},
+		{
+			"PosixRename",
+			func(record func(*Request)) Handlers {
+				return Handlers{FileCmd: contextPosixRenamer(record)}
+			},
+			func(c *Client, _ *File) error { return c.PosixRename("foo", "bar") },
+		},
+		{
+			"PosixRenameFallback",
+			func(record func(*Request)) Handlers {
+				return Handlers{FileCmd: contextFileCmder(record)}
+			},
+			func(c *Client, _ *File) error { return c.PosixRename("foo", "bar") },
+		},
+		{
+			"StatVFS",
+			func(record func(*Request)) Handlers {
+				return Handlers{FileCmd: contextStatVFS(record)}
+			},
+			func(c *Client, _ *File) error {
+				_, err := c.StatVFS("foo")
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seen := make(chan context.Context, 1)
+			handlers := tc.handlers(func(r *Request) {
+				if err := r.Context().Err(); err != nil {
+					t.Errorf("request context already done: %v", err)
+				}
+				select {
+				case seen <- r.Context():
+				default:
+					t.Error("handler called more than once")
+				}
+			})
+			p := clientRequestServerPairWithHandlers(t, handlers)
+			defer p.Close()
+			defer checkRequestServerAllocator(t, p)
+
+			var file *File
+			if handlers.FilePut != nil {
+				var err error
+				file, err = p.cli.Create("foo")
+				if err != nil {
+					t.Fatal(err)
+				}
+				open, ok := p.svr.getRequest(file.handle)
+				if !ok {
+					t.Fatal("could not get request")
+				}
+				ctx := open.Context()
+				defer func() {
+					if err := ctx.Err(); err != nil {
+						t.Errorf("open file context already done: %v", err)
+					}
+					if err := file.Close(); err != nil {
+						t.Fatal(err)
+					}
+					if !errors.Is(ctx.Err(), context.Canceled) {
+						t.Error("open file context still active after close")
+					}
+				}()
+			}
+
+			if err := tc.call(p.cli, file); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case reqCtx := <-seen:
+				if !errors.Is(reqCtx.Err(), context.Canceled) {
+					t.Error("request context still active after reply")
+				}
+			default:
+				t.Fatal("handler was not called")
+			}
+		})
+	}
 }
 
 func putTestFile(cli *Client, path, content string) (int, error) {
