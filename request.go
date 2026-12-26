@@ -151,10 +151,6 @@ type Request struct {
 	// attribute flags of an open, where Flags holds the pflags
 	attrFlags uint32
 
-	// access mode chosen at open time: whether this handle may read / write
-	openRead  bool
-	openWrite bool
-
 	// reader/writer/readdir from handlers
 	state
 
@@ -345,10 +341,8 @@ func (r *Request) open(h Handlers, pkt requestPacket) responsePacket {
 
 	id := pkt.id()
 
-	// APPEND, CREAT, TRUNC and EXCL do not grant an access mode.
-	r.openRead = flags.Read
-	r.openWrite = flags.Write
-
+	// APPEND, CREAT, TRUNC and EXCL do not grant an access mode:
+	// the handle is chosen by the READ and WRITE flags alone.
 	switch {
 	case flags.Read && flags.Write:
 		if openFileWriter, ok := h.FilePut.(OpenFileWriter); ok {
@@ -371,8 +365,6 @@ func (r *Request) open(h Handlers, pkt requestPacket) responsePacket {
 		r.setWriterAt(wr)
 
 	case flags.Read:
-		// Clear CREAT and TRUNC so a read handler cannot create or truncate.
-		r.Flags &^= sshFxfCreat | sshFxfTrunc
 		r.Method = "Get"
 		rd, err := h.FileGet.Fileread(r)
 		if err != nil {
@@ -394,7 +386,7 @@ func (r *Request) open(h Handlers, pkt requestPacket) responsePacket {
 
 // mayWrite reports whether the handle was opened for writing.
 func (r *Request) mayWrite() bool {
-	return r.openWrite
+	return r.Pflags().Write
 }
 
 func (r *Request) opendir(h Handlers, pkt requestPacket) responsePacket {

@@ -7,28 +7,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A handle opened without WRITE must never write.
-func TestRequestOpenAccessModeTable(t *testing.T) {
+// An open carrying READ but not WRITE is a read handle, whatever else
+// rides along: APPEND, CREAT, TRUNC and EXCL grant no access mode.
+// Writes and truncates on the handle are refused, reads succeed, and
+// the file is left exactly as it was.
+func TestRequestOpenReadOnly(t *testing.T) {
 	cases := []struct {
-		name      string
-		pflags    uint32
-		wantOpen  bool
-		wantWrite bool
-		wantRead  bool
+		name   string
+		pflags uint32
 	}{
-		{"read", sshFxfRead, true, false, true},
-		{"read_append", sshFxfRead | sshFxfAppend, true, false, true},
-		{"read_creat", sshFxfRead | sshFxfCreat, true, false, true},
-		{"read_trunc", sshFxfRead | sshFxfTrunc, true, false, true},
-		{"read_excl", sshFxfRead | sshFxfExcl, true, false, true},
-		{"write", sshFxfWrite, true, true, false},
-		{"write_append", sshFxfWrite | sshFxfAppend, true, true, false},
-		{"read_write", sshFxfRead | sshFxfWrite, true, true, true},
-		{"read_write_append", sshFxfRead | sshFxfWrite | sshFxfAppend, true, true, true},
-		{"append_alone", sshFxfAppend, false, false, false},
-		{"creat_alone", sshFxfCreat, false, false, false},
-		{"trunc_alone", sshFxfTrunc, false, false, false},
-		{"none", 0, false, false, false},
+		{name: "read", pflags: sshFxfRead},
+		{name: "read_append", pflags: sshFxfRead | sshFxfAppend},
+		{name: "read_creat", pflags: sshFxfRead | sshFxfCreat},
+		{name: "read_trunc", pflags: sshFxfRead | sshFxfTrunc},
+		{name: "read_excl", pflags: sshFxfRead | sshFxfExcl},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -38,40 +30,130 @@ func TestRequestOpenAccessModeTable(t *testing.T) {
 			require.NoError(t, err)
 
 			f, err := p.cli.open("/foo", tc.pflags)
-			if !tc.wantOpen {
-				require.Error(t, err)
-				return
-			}
 			require.NoError(t, err)
 			defer f.Close()
 
-			_, werr := f.WriteAt([]byte("XYZ"), 0)
-			if tc.wantWrite {
-				assert.NoError(t, werr)
-			} else {
-				assert.Error(t, werr, "write on a handle opened without WRITE must be refused")
-			}
+			_, err = f.WriteAt([]byte("XYZ"), 0)
+			assert.Error(t, err, "write on a handle opened without WRITE must be refused")
+
+			err = f.Truncate(1)
+			assert.Error(t, err, "fsetstat on a read handle must be refused")
 
 			buf := make([]byte, 5)
-			_, rerr := f.ReadAt(buf, 0)
-			if tc.wantRead {
-				assert.NoError(t, rerr)
-			} else {
-				assert.Error(t, rerr)
-			}
-
-			terr := f.Truncate(1)
-			if tc.wantWrite {
-				assert.NoError(t, terr)
-			} else {
-				assert.Error(t, terr, "fsetstat on a read handle must be refused")
-			}
+			_, err = f.ReadAt(buf, 0)
+			assert.NoError(t, err)
+			assert.Equal(t, []byte("hello"), buf)
 
 			got, err := getTestFile(p.cli, "/foo")
 			require.NoError(t, err)
-			if !tc.wantWrite {
-				assert.Equal(t, []byte("hello"), got, "file must be unchanged after refused writes")
-			}
+			assert.Equal(t, []byte("hello"), got, "file must be unchanged after refused writes")
+		})
+	}
+}
+
+// An open carrying WRITE but not READ is a write handle: writes and
+// truncates succeed, reads are refused.
+func TestRequestOpenWriteOnly(t *testing.T) {
+	cases := []struct {
+		name   string
+		pflags uint32
+	}{
+		{name: "write", pflags: sshFxfWrite},
+		{name: "write_append", pflags: sshFxfWrite | sshFxfAppend},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := clientRequestServerPair(t)
+			defer p.Close()
+			_, err := putTestFile(p.cli, "/foo", "hello")
+			require.NoError(t, err)
+
+			f, err := p.cli.open("/foo", tc.pflags)
+			require.NoError(t, err)
+			defer f.Close()
+
+			buf := make([]byte, 5)
+			_, err = f.ReadAt(buf, 0)
+			assert.Error(t, err, "read on a handle opened without READ must be refused")
+
+			_, err = f.WriteAt([]byte("XYZ"), 0)
+			assert.NoError(t, err)
+
+			err = f.Truncate(1)
+			assert.NoError(t, err)
+
+			got, err := getTestFile(p.cli, "/foo")
+			require.NoError(t, err)
+			assert.Equal(t, []byte("X"), got)
+		})
+	}
+}
+
+// An open carrying both READ and WRITE is a read-write handle: reads,
+// writes and truncates all succeed.
+func TestRequestOpenReadWrite(t *testing.T) {
+	cases := []struct {
+		name   string
+		pflags uint32
+	}{
+		{name: "read_write", pflags: sshFxfRead | sshFxfWrite},
+		{name: "read_write_append", pflags: sshFxfRead | sshFxfWrite | sshFxfAppend},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := clientRequestServerPair(t)
+			defer p.Close()
+			_, err := putTestFile(p.cli, "/foo", "hello")
+			require.NoError(t, err)
+
+			f, err := p.cli.open("/foo", tc.pflags)
+			require.NoError(t, err)
+			defer f.Close()
+
+			buf := make([]byte, 5)
+			_, err = f.ReadAt(buf, 0)
+			assert.NoError(t, err)
+			assert.Equal(t, []byte("hello"), buf)
+
+			_, err = f.WriteAt([]byte("XYZ"), 0)
+			assert.NoError(t, err)
+
+			err = f.Truncate(1)
+			assert.NoError(t, err)
+
+			got, err := getTestFile(p.cli, "/foo")
+			require.NoError(t, err)
+			assert.Equal(t, []byte("X"), got)
+		})
+	}
+}
+
+// An open with neither READ nor WRITE is refused outright, as the
+// plain Server answers EINVAL to the same flags: APPEND, CREAT or
+// TRUNC alone grant no access mode.
+func TestRequestOpenNoAccessMode(t *testing.T) {
+	cases := []struct {
+		name   string
+		pflags uint32
+	}{
+		{name: "append_alone", pflags: sshFxfAppend},
+		{name: "creat_alone", pflags: sshFxfCreat},
+		{name: "trunc_alone", pflags: sshFxfTrunc},
+		{name: "none", pflags: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := clientRequestServerPair(t)
+			defer p.Close()
+			_, err := putTestFile(p.cli, "/foo", "hello")
+			require.NoError(t, err)
+
+			_, err = p.cli.open("/foo", tc.pflags)
+			assert.Error(t, err)
+
+			got, err := getTestFile(p.cli, "/foo")
+			require.NoError(t, err)
+			assert.Equal(t, []byte("hello"), got, "file must be unchanged after a refused open")
 		})
 	}
 }
@@ -83,11 +165,11 @@ func TestRequestReadCreatDoesNotCreateWritableFile(t *testing.T) {
 	f, err := p.cli.open("/newfile", sshFxfRead|sshFxfCreat)
 	if err == nil {
 		defer f.Close()
-		_, werr := f.WriteAt([]byte("nope"), 0)
-		assert.Error(t, werr)
+		_, err := f.WriteAt([]byte("nope"), 0)
+		assert.Error(t, err)
 	}
 	r := p.testHandler()
-	if ff, ferr := r.fetch("/newfile"); ferr == nil {
+	if ff, err := r.fetch("/newfile"); err == nil {
 		assert.Empty(t, ff.content)
 	}
 }
