@@ -957,3 +957,25 @@ func TestClientReadFromUnexpectedEOF(t *testing.T) {
 		})
 	}
 }
+
+// A negative offset must be rejected locally, like Seek does, instead of
+// being converted to a huge uint64 offset and sent to the server.
+func TestFileReadWriteAtNegativeOffset(t *testing.T) {
+	var requests int
+	c := startScriptedClient(t, func(_ fxp, id uint32) (fxp, []byte, bool) {
+		requests++
+		return sshFxpStatus, statusBody(marshalUint32(nil, id), sshFxOk), true
+	})
+	defer c.Close()
+
+	f := &File{c: c, path: "somefile", handle: "somehandle"}
+	if n, err := f.ReadAt(make([]byte, 4), -1); n != 0 || !errors.Is(err, os.ErrInvalid) {
+		t.Errorf("ReadAt(-1) = %d, %v; want 0, os.ErrInvalid", n, err)
+	}
+	if n, err := f.WriteAt([]byte("data"), -1); n != 0 || !errors.Is(err, os.ErrInvalid) {
+		t.Errorf("WriteAt(-1) = %d, %v; want 0, os.ErrInvalid", n, err)
+	}
+	if requests != 0 {
+		t.Errorf("server received %d requests, want 0", requests)
+	}
+}
