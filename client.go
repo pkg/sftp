@@ -1432,6 +1432,9 @@ func (f *File) readAt(b []byte, off int64) (int, error) {
 	if f.handle == "" {
 		return 0, os.ErrClosed
 	}
+	if off < 0 {
+		return 0, os.ErrInvalid
+	}
 
 	if len(b) <= f.c.maxPacket {
 		// This should be able to be serviced with 1/2 requests.
@@ -2031,6 +2034,9 @@ func (f *File) WriteAt(b []byte, off int64) (written int, err error) {
 // writeAt must be called while holding either the Read or Write mutex in File.
 // This code is concurrent safe with itself, but not with Close.
 func (f *File) writeAt(b []byte, off int64) (written int, err error) {
+	if off < 0 {
+		return 0, os.ErrInvalid
+	}
 	if len(b) <= f.c.maxPacket {
 		// We can do this in one write.
 		return f.writeChunkAt(nil, b, off)
