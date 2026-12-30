@@ -175,144 +175,199 @@ func (discardFileWriter) WriteAt(p []byte, _ int64) (int, error) {
 	return len(p), nil
 }
 
-type contextFileLister func(*Request)
+type contextFileLister chan context.Context
 
-func (record contextFileLister) Filelist(r *Request) (ListerAt, error) {
-	record(r)
-	return listerat{fileInfoFromStat(&FileStat{}, "foo")}, nil
+func (seen contextFileLister) Filelist(r *Request) (ListerAt, error) {
+	ctx := r.Context()
+	select {
+	case seen <- ctx:
+		return listerat{fileInfoFromStat(&FileStat{}, "foo")}, ctx.Err()
+	default:
+		return nil, errors.New("handler called more than once")
+	}
 }
 
-type contextFileCmder func(*Request)
+type contextFileCmder chan context.Context
 
-func (record contextFileCmder) Filecmd(r *Request) error {
-	record(r)
-	return nil
+func (seen contextFileCmder) Filecmd(r *Request) error {
+	ctx := r.Context()
+	select {
+	case seen <- ctx:
+		return ctx.Err()
+	default:
+		return errors.New("handler called more than once")
+	}
 }
 
-type contextPosixRenamer func(*Request)
+type contextPosixRenamer chan context.Context
 
 func (contextPosixRenamer) Filecmd(*Request) error {
-	panic("unexpected Filecmd instead of PosixRename")
+	return errors.New("unexpected Filecmd instead of PosixRename")
 }
 
-func (record contextPosixRenamer) PosixRename(r *Request) error {
-	record(r)
-	return nil
+func (seen contextPosixRenamer) PosixRename(r *Request) error {
+	ctx := r.Context()
+	select {
+	case seen <- ctx:
+		return ctx.Err()
+	default:
+		return errors.New("handler called more than once")
+	}
 }
 
-type contextStatVFS func(*Request)
+type contextStatVFS chan context.Context
 
 func (contextStatVFS) Filecmd(*Request) error {
-	panic("unexpected Filecmd instead of StatVFS")
+	return errors.New("unexpected Filecmd instead of StatVFS")
 }
 
-func (record contextStatVFS) StatVFS(r *Request) (*StatVFS, error) {
-	record(r)
-	return &StatVFS{}, nil
-}
-
-func TestRequestContext(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		handlers func(record func(*Request)) Handlers
-		call     func(*Client, *File) error
-	}{
-		{
-			"Fstat",
-			func(record func(*Request)) Handlers {
-				return Handlers{FilePut: discardFileWriter{}, FileList: contextFileLister(record)}
-			},
-			func(_ *Client, f *File) error {
-				_, err := f.Stat()
-				return err
-			},
-		},
-		{
-			"Fsetstat",
-			func(record func(*Request)) Handlers {
-				return Handlers{FilePut: discardFileWriter{}, FileCmd: contextFileCmder(record)}
-			},
-			func(_ *Client, f *File) error { return f.Truncate(2) },
-		},
-		{
-			"PosixRename",
-			func(record func(*Request)) Handlers {
-				return Handlers{FileCmd: contextPosixRenamer(record)}
-			},
-			func(c *Client, _ *File) error { return c.PosixRename("foo", "bar") },
-		},
-		{
-			"PosixRenameFallback",
-			func(record func(*Request)) Handlers {
-				return Handlers{FileCmd: contextFileCmder(record)}
-			},
-			func(c *Client, _ *File) error { return c.PosixRename("foo", "bar") },
-		},
-		{
-			"StatVFS",
-			func(record func(*Request)) Handlers {
-				return Handlers{FileCmd: contextStatVFS(record)}
-			},
-			func(c *Client, _ *File) error {
-				_, err := c.StatVFS("foo")
-				return err
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			seen := make(chan context.Context, 1)
-			handlers := tc.handlers(func(r *Request) {
-				if err := r.Context().Err(); err != nil {
-					t.Errorf("request context already done: %v", err)
-				}
-				select {
-				case seen <- r.Context():
-				default:
-					t.Error("handler called more than once")
-				}
-			})
-			p := clientRequestServerPairWithHandlers(t, handlers)
-			defer p.Close()
-			defer checkRequestServerAllocator(t, p)
-
-			var file *File
-			if handlers.FilePut != nil {
-				var err error
-				file, err = p.cli.Create("foo")
-				if err != nil {
-					t.Fatal(err)
-				}
-				open, ok := p.svr.getRequest(file.handle)
-				if !ok {
-					t.Fatal("could not get request")
-				}
-				ctx := open.Context()
-				defer func() {
-					if err := ctx.Err(); err != nil {
-						t.Errorf("open file context already done: %v", err)
-					}
-					if err := file.Close(); err != nil {
-						t.Fatal(err)
-					}
-					if !errors.Is(ctx.Err(), context.Canceled) {
-						t.Error("open file context still active after close")
-					}
-				}()
-			}
-
-			if err := tc.call(p.cli, file); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case reqCtx := <-seen:
-				if !errors.Is(reqCtx.Err(), context.Canceled) {
-					t.Error("request context still active after reply")
-				}
-			default:
-				t.Fatal("handler was not called")
-			}
-		})
+func (seen contextStatVFS) StatVFS(r *Request) (*StatVFS, error) {
+	ctx := r.Context()
+	select {
+	case seen <- ctx:
+		return &StatVFS{}, ctx.Err()
+	default:
+		return nil, errors.New("handler called more than once")
 	}
+}
+
+func TestRequestContextFstat(t *testing.T) {
+	seen := make(contextFileLister, 1)
+	p := clientRequestServerPairWithHandlers(t, Handlers{
+		FilePut:  discardFileWriter{},
+		FileList: seen,
+	})
+	defer p.Close()
+
+	f, err := p.cli.Create("foo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	open, ok := p.svr.getRequest(f.handle)
+	if !ok {
+		t.Fatal("could not get request")
+	}
+
+	if _, err := f.Stat(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ctx := <-seen:
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Error("request context still active after reply")
+		}
+	default:
+		t.Fatal("handler was not called")
+	}
+
+	if err := open.Context().Err(); err != nil {
+		t.Errorf("open file context already done: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(open.Context().Err(), context.Canceled) {
+		t.Error("open file context still active after close")
+	}
+	checkRequestServerAllocator(t, p)
+}
+
+func TestRequestContextFsetstat(t *testing.T) {
+	seen := make(contextFileCmder, 1)
+	p := clientRequestServerPairWithHandlers(t, Handlers{
+		FilePut: discardFileWriter{},
+		FileCmd: seen,
+	})
+	defer p.Close()
+
+	f, err := p.cli.Create("foo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	open, ok := p.svr.getRequest(f.handle)
+	if !ok {
+		t.Fatal("could not get request")
+	}
+
+	if err := f.Truncate(2); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ctx := <-seen:
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Error("request context still active after reply")
+		}
+	default:
+		t.Fatal("handler was not called")
+	}
+
+	if err := open.Context().Err(); err != nil {
+		t.Errorf("open file context already done: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(open.Context().Err(), context.Canceled) {
+		t.Error("open file context still active after close")
+	}
+	checkRequestServerAllocator(t, p)
+}
+
+func TestRequestContextPosixRename(t *testing.T) {
+	seen := make(contextPosixRenamer, 1)
+	p := clientRequestServerPairWithHandlers(t, Handlers{FileCmd: seen})
+	defer p.Close()
+
+	if err := p.cli.PosixRename("foo", "bar"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ctx := <-seen:
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Error("request context still active after reply")
+		}
+	default:
+		t.Fatal("handler was not called")
+	}
+	checkRequestServerAllocator(t, p)
+}
+
+func TestRequestContextPosixRenameFallback(t *testing.T) {
+	seen := make(contextFileCmder, 1)
+	p := clientRequestServerPairWithHandlers(t, Handlers{FileCmd: seen})
+	defer p.Close()
+
+	if err := p.cli.PosixRename("foo", "bar"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ctx := <-seen:
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Error("request context still active after reply")
+		}
+	default:
+		t.Fatal("handler was not called")
+	}
+	checkRequestServerAllocator(t, p)
+}
+
+func TestRequestContextStatVFS(t *testing.T) {
+	seen := make(contextStatVFS, 1)
+	p := clientRequestServerPairWithHandlers(t, Handlers{FileCmd: seen})
+	defer p.Close()
+
+	if _, err := p.cli.StatVFS("foo"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ctx := <-seen:
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Error("request context still active after reply")
+		}
+	default:
+		t.Fatal("handler was not called")
+	}
+	checkRequestServerAllocator(t, p)
 }
 
 func putTestFile(cli *Client, path, content string) (int, error) {
