@@ -131,7 +131,9 @@ func (fs *root) openfile(pathname string, flags uint32) (*memFile, error) {
 		return nil, os.ErrInvalid
 	}
 
-	if pflags.Trunc {
+	if pflags.Trunc && pflags.Write {
+		// Like the kernel, only honour TRUNC when the access mode
+		// allows writing: a read-only open must not truncate.
 		if err := file.Truncate(0); err != nil {
 			return nil, err
 		}

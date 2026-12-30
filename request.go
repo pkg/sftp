@@ -341,31 +341,27 @@ func (r *Request) open(h Handlers, pkt requestPacket) responsePacket {
 
 	id := pkt.id()
 
+	// APPEND, CREAT, TRUNC and EXCL do not grant an access mode:
+	// the handle is chosen by the READ and WRITE flags alone.
 	switch {
-	case flags.Write, flags.Append, flags.Creat, flags.Trunc:
-		if flags.Read {
-			if openFileWriter, ok := h.FilePut.(OpenFileWriter); ok {
-				r.Method = "Open"
-				rw, err := openFileWriter.OpenFile(r)
-				if err != nil {
-					return statusFromError(id, err)
-				}
-
-				r.setWriterAtReaderAt(rw)
-
-				return &sshFxpHandlePacket{
-					ID:     id,
-					Handle: r.handle,
-				}
+	case flags.Read && flags.Write:
+		if openFileWriter, ok := h.FilePut.(OpenFileWriter); ok {
+			r.Method = "Open"
+			rw, err := openFileWriter.OpenFile(r)
+			if err != nil {
+				return statusFromError(id, err)
 			}
+			r.setWriterAtReaderAt(rw)
+			return &sshFxpHandlePacket{ID: id, Handle: r.handle}
 		}
-
+		// No combined handler: fall through to the write handle, as before.
+		fallthrough
+	case flags.Write:
 		r.Method = "Put"
 		wr, err := h.FilePut.Filewrite(r)
 		if err != nil {
 			return statusFromError(id, err)
 		}
-
 		r.setWriterAt(wr)
 
 	case flags.Read:
@@ -374,10 +370,11 @@ func (r *Request) open(h Handlers, pkt requestPacket) responsePacket {
 		if err != nil {
 			return statusFromError(id, err)
 		}
-
 		r.setReaderAt(rd)
 
 	default:
+		// Neither READ nor WRITE (e.g. APPEND, CREAT or TRUNC alone):
+		// the plain Server answers EINVAL to the same flags.
 		return statusFromError(id, errors.New("bad file flags"))
 	}
 
