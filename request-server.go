@@ -289,7 +289,7 @@ func (rs *RequestServer) packetWorker(ctx context.Context, pktChan chan orderedR
 			request, ok := rs.getRequest(handle)
 			if !ok {
 				rpkt = statusFromError(pkt.ID, EBADF)
-			} else if !request.mayWrite() {
+			} else if !request.Pflags().Write {
 				// FSETSTAT needs a handle opened for writing.
 				rpkt = statusFromError(pkt.ID, ErrSSHFxPermissionDenied)
 			} else {

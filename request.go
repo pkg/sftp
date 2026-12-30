@@ -384,11 +384,6 @@ func (r *Request) open(h Handlers, pkt requestPacket) responsePacket {
 	}
 }
 
-// mayWrite reports whether the handle was opened for writing.
-func (r *Request) mayWrite() bool {
-	return r.Pflags().Write
-}
-
 func (r *Request) opendir(h Handlers, pkt requestPacket) responsePacket {
 	r.Method = "List"
 	la, err := h.FileList.Filelist(r)

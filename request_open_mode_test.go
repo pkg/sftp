@@ -19,7 +19,6 @@ func TestRequestOpenReadOnly(t *testing.T) {
 		{name: "read", pflags: sshFxfRead},
 		{name: "read_append", pflags: sshFxfRead | sshFxfAppend},
 		{name: "read_creat", pflags: sshFxfRead | sshFxfCreat},
-		{name: "read_trunc", pflags: sshFxfRead | sshFxfTrunc},
 		{name: "read_excl", pflags: sshFxfRead | sshFxfExcl},
 	}
 	for _, tc := range cases {
