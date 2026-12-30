@@ -2,6 +2,7 @@ package sftp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -161,6 +162,211 @@ func TestRequestCacheState(t *testing.T) {
 	err = p.cli.Remove("/foo")
 	assert.NoError(t, err)
 	assert.Len(t, p.svr.openRequests, 0)
+	checkRequestServerAllocator(t, p)
+}
+
+type discardFileWriter struct{}
+
+func (w discardFileWriter) Filewrite(*Request) (io.WriterAt, error) {
+	return w, nil
+}
+
+func (discardFileWriter) WriteAt(p []byte, _ int64) (int, error) {
+	return len(p), nil
+}
+
+type contextFileLister chan context.Context
+
+func (seen contextFileLister) Filelist(r *Request) (ListerAt, error) {
+	ctx := r.Context()
+	select {
+	case seen <- ctx:
+		return listerat{fileInfoFromStat(&FileStat{}, "foo")}, ctx.Err()
+	default:
+		return nil, errors.New("handler called more than once")
+	}
+}
+
+type contextFileCmder chan context.Context
+
+func (seen contextFileCmder) Filecmd(r *Request) error {
+	ctx := r.Context()
+	select {
+	case seen <- ctx:
+		return ctx.Err()
+	default:
+		return errors.New("handler called more than once")
+	}
+}
+
+type contextPosixRenamer chan context.Context
+
+func (contextPosixRenamer) Filecmd(*Request) error {
+	return errors.New("unexpected Filecmd instead of PosixRename")
+}
+
+func (seen contextPosixRenamer) PosixRename(r *Request) error {
+	ctx := r.Context()
+	select {
+	case seen <- ctx:
+		return ctx.Err()
+	default:
+		return errors.New("handler called more than once")
+	}
+}
+
+type contextStatVFS chan context.Context
+
+func (contextStatVFS) Filecmd(*Request) error {
+	return errors.New("unexpected Filecmd instead of StatVFS")
+}
+
+func (seen contextStatVFS) StatVFS(r *Request) (*StatVFS, error) {
+	ctx := r.Context()
+	select {
+	case seen <- ctx:
+		return &StatVFS{}, ctx.Err()
+	default:
+		return nil, errors.New("handler called more than once")
+	}
+}
+
+func TestRequestContextFstat(t *testing.T) {
+	seen := make(contextFileLister, 1)
+	p := clientRequestServerPairWithHandlers(t, Handlers{
+		FilePut:  discardFileWriter{},
+		FileList: seen,
+	})
+	defer p.Close()
+
+	f, err := p.cli.Create("foo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	open, ok := p.svr.getRequest(f.handle)
+	if !ok {
+		t.Fatal("could not get request")
+	}
+
+	if _, err := f.Stat(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ctx := <-seen:
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Error("request context still active after reply")
+		}
+	default:
+		t.Fatal("handler was not called")
+	}
+
+	if err := open.Context().Err(); err != nil {
+		t.Errorf("open file context already done: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(open.Context().Err(), context.Canceled) {
+		t.Error("open file context still active after close")
+	}
+	checkRequestServerAllocator(t, p)
+}
+
+func TestRequestContextFsetstat(t *testing.T) {
+	seen := make(contextFileCmder, 1)
+	p := clientRequestServerPairWithHandlers(t, Handlers{
+		FilePut: discardFileWriter{},
+		FileCmd: seen,
+	})
+	defer p.Close()
+
+	f, err := p.cli.Create("foo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	open, ok := p.svr.getRequest(f.handle)
+	if !ok {
+		t.Fatal("could not get request")
+	}
+
+	if err := f.Truncate(2); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ctx := <-seen:
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Error("request context still active after reply")
+		}
+	default:
+		t.Fatal("handler was not called")
+	}
+
+	if err := open.Context().Err(); err != nil {
+		t.Errorf("open file context already done: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(open.Context().Err(), context.Canceled) {
+		t.Error("open file context still active after close")
+	}
+	checkRequestServerAllocator(t, p)
+}
+
+func TestRequestContextPosixRename(t *testing.T) {
+	seen := make(contextPosixRenamer, 1)
+	p := clientRequestServerPairWithHandlers(t, Handlers{FileCmd: seen})
+	defer p.Close()
+
+	if err := p.cli.PosixRename("foo", "bar"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ctx := <-seen:
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Error("request context still active after reply")
+		}
+	default:
+		t.Fatal("handler was not called")
+	}
+	checkRequestServerAllocator(t, p)
+}
+
+func TestRequestContextPosixRenameFallback(t *testing.T) {
+	seen := make(contextFileCmder, 1)
+	p := clientRequestServerPairWithHandlers(t, Handlers{FileCmd: seen})
+	defer p.Close()
+
+	if err := p.cli.PosixRename("foo", "bar"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ctx := <-seen:
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Error("request context still active after reply")
+		}
+	default:
+		t.Fatal("handler was not called")
+	}
+	checkRequestServerAllocator(t, p)
+}
+
+func TestRequestContextStatVFS(t *testing.T) {
+	seen := make(contextStatVFS, 1)
+	p := clientRequestServerPairWithHandlers(t, Handlers{FileCmd: seen})
+	defer p.Close()
+
+	if _, err := p.cli.StatVFS("foo"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ctx := <-seen:
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Error("request context still active after reply")
+		}
+	default:
+		t.Fatal("handler was not called")
+	}
 	checkRequestServerAllocator(t, p)
 }
 
