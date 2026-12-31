@@ -197,7 +197,11 @@ type Client struct {
 	handles        map[string]struct{} // Handles of open files and directories.
 	singleFileOpen atomic.Bool
 
+	limits *Limits // Server limits reported by limits@openssh.com, if any.
+
 	maxPacket             int // max packet size read or written.
+	maxReadLength         int // effective maximum read length, including server limits.
+	maxWriteLength        int // effective maximum write length, including server limits.
 	maxConcurrentRequests int
 	nextid                uint32
 
@@ -308,6 +312,11 @@ func newClientPipe(rd, stderr io.Reader, wr io.WriteCloser, wait func() error, o
 		return nil, fmt.Errorf("error receiving version packet from server: %w", err)
 	}
 
+	if err := c.initLimits(); err != nil {
+		wr.Close()
+		return nil, fmt.Errorf("error querying server limits: %w", err)
+	}
+
 	c.clientConn.wg.Add(1)
 	go func() {
 		defer c.clientConn.wg.Done()
@@ -332,7 +341,14 @@ func (c *Client) Create(path string) (*File, error) {
 	return c.open(path, toPflags(os.O_RDWR|os.O_CREATE|os.O_TRUNC))
 }
 
-const sftpProtocolVersion = 3 // https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02
+const (
+	sftpProtocolVersion = 3 // https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02
+
+	// maxPacketOverhead is the allowance between a transfer's data length and
+	// the total size of the SFTP packet carrying it, matching OpenSSH's 34000
+	// byte recommended packet size for a 32768 byte payload.
+	maxPacketOverhead = 1232
+)
 
 func (c *Client) sendInit() error {
 	return c.clientConn.conn.sendPacket(&sshFxInitPacket{
@@ -387,6 +403,108 @@ func (c *Client) recvVersion() error {
 func (c *Client) HasExtension(name string) (string, bool) {
 	data, ok := c.ext[name]
 	return data, ok
+}
+
+// Limits returns the limits reported by the server through the limits@openssh.com extension.
+//
+// If the server does not support the extension, Limits returns a [StatusError]
+// with code [ErrSSHFxOpUnsupported].
+func (c *Client) Limits() (*Limits, error) {
+	if c.limits == nil {
+		return nil, &StatusError{
+			Code: sshFxOPUnsupported,
+			msg:  "limits not supported",
+		}
+	}
+
+	limits := *c.limits
+	return &limits, nil
+}
+
+// initLimits queries the server for its limits when the limits@openssh.com
+// extension is advertised, and caps the request sizes accordingly.
+func (c *Client) initLimits() error {
+	ext := openssh.ExtensionLimits()
+	version, ok := c.HasExtension(ext.Name)
+	if !ok || version != ext.Data {
+		return nil
+	}
+
+	id := c.nextID()
+	if err := c.clientConn.conn.sendPacket(&sshFxpLimitsPacket{ID: id}); err != nil {
+		return err
+	}
+
+	typ, data, err := c.recvPacket(0)
+	if err != nil {
+		return err
+	}
+	if typ == sshFxpStatus {
+		return normaliseError(unmarshalStatus(id, data))
+	}
+	if typ != sshFxpExtendedReply {
+		return &unexpectedPacketErr{want: sshFxpExtendedReply, got: typ}
+	}
+
+	data, err = unmarshalSID(id, data)
+	if err != nil {
+		return err
+	}
+
+	var reply openssh.LimitsExtendedReplyPacket
+	if err := reply.UnmarshalBinary(data); err != nil {
+		return err
+	}
+
+	c.limits = &Limits{
+		MaxPacketLength: reply.MaxPacketLength,
+		MaxReadLength:   reply.MaxReadLength,
+		MaxWriteLength:  reply.MaxWriteLength,
+		MaxOpenHandles:  reply.MaxOpenHandles,
+	}
+	c.applyLimits(c.limits)
+	return nil
+}
+
+func (c *Client) applyLimits(limits *Limits) {
+	maxRead := c.maxPacket
+	maxWrite := c.maxPacket
+
+	if limits.MaxPacketLength > 0 {
+		maxData := uint64(1)
+		if limits.MaxPacketLength > maxPacketOverhead {
+			maxData = limits.MaxPacketLength - maxPacketOverhead
+		}
+		maxRead = capPacketSize(maxRead, maxData)
+		maxWrite = capPacketSize(maxWrite, maxData)
+	}
+
+	maxRead = capPacketSize(maxRead, limits.MaxReadLength)
+	maxWrite = capPacketSize(maxWrite, limits.MaxWriteLength)
+
+	c.maxReadLength = maxRead
+	c.maxWriteLength = maxWrite
+}
+
+func capPacketSize(current int, limit uint64) int {
+	if limit == 0 || limit >= uint64(current) {
+		return current
+	}
+	return int(limit)
+}
+
+func (c *Client) readChunkSize() int {
+	if c.maxReadLength > 0 && c.maxReadLength < c.maxPacket {
+		return c.maxReadLength
+	}
+	return c.maxPacket
+}
+
+func (c *Client) writeChunkSize() int {
+	if c.maxWriteLength > 0 && c.maxWriteLength < c.maxPacket {
+		return c.maxWriteLength
+	}
+	return c.maxPacket
 }
 
 // Walk returns a new Walker rooted at root.
@@ -1365,42 +1483,52 @@ func (f *File) Read(b []byte) (int, error) {
 // readChunkAt attempts to read the whole entire length of the buffer from the file starting at the offset.
 // It will continue progressively reading into the buffer until it fills the whole buffer, or an error occurs.
 func (f *File) readChunkAt(ch chan result, b []byte, off int64) (n int, err error) {
-	for err == nil && n < len(b) {
-		id := f.c.nextID()
-		typ, data, err := f.c.sendPacket(context.Background(), ch, &sshFxpReadPacket{
-			ID:     id,
-			Handle: f.handle,
-			Offset: uint64(off) + uint64(n),
-			Len:    uint32(len(b) - n),
-		})
-		if err != nil {
-			return n, err
-		}
-
-		switch typ {
-		case sshFxpStatus:
-			return n, normaliseError(unmarshalStatus(id, data))
-
-		case sshFxpData:
-			data, err = unmarshalDataReply(id, data)
-			if err != nil {
-				return n, err
-			}
-			n += copy(b[n:], data)
-
-		default:
-			return n, unimplementedPacketErr(typ)
+	for n < len(b) {
+		read, readErr := f.readOnceAt(ch, b[n:], off+int64(n))
+		n += read
+		if readErr != nil {
+			return n, readErr
 		}
 	}
 
-	return
+	return n, nil
+}
+
+// readOnceAt requests data once at the specified offset. Unlike readChunkAt,
+// it does not retry when the server returns fewer bytes than requested.
+func (f *File) readOnceAt(ch chan result, b []byte, off int64) (n int, err error) {
+	id := f.c.nextID()
+	typ, data, err := f.c.sendPacket(context.Background(), ch, &sshFxpReadPacket{
+		ID:     id,
+		Handle: f.handle,
+		Offset: uint64(off),
+		Len:    uint32(len(b)),
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	switch typ {
+	case sshFxpStatus:
+		return 0, normaliseError(unmarshalStatus(id, data))
+
+	case sshFxpData:
+		data, err = unmarshalDataReply(id, data)
+		if err != nil {
+			return 0, err
+		}
+		return copy(b, data), nil
+
+	default:
+		return 0, unimplementedPacketErr(typ)
+	}
 }
 
 func (f *File) readAtSequential(b []byte, off int64) (read int, err error) {
 	for read < len(b) {
 		rb := b[read:]
-		if len(rb) > f.c.maxPacket {
-			rb = rb[:f.c.maxPacket]
+		if chunkSize := f.c.readChunkSize(); len(rb) > chunkSize {
+			rb = rb[:chunkSize]
 		}
 		n, err := f.readChunkAt(nil, rb, off+int64(read))
 		if n < 0 {
@@ -1426,6 +1554,20 @@ func (f *File) ReadAt(b []byte, off int64) (int, error) {
 	return f.readAt(b, off)
 }
 
+// readFirstChunkAt reads once to find the chunk size for subsequent concurrent reads.
+// It returns the remaining buffer and its starting offset.
+func (f *File) readFirstChunkAt(b []byte, off int64, tryChunkSize int) (bNext []byte, offNext int64, chunkSize int, err error) {
+	first := b
+	if len(first) > tryChunkSize {
+		first = first[:tryChunkSize]
+	}
+	n, err := f.readOnceAt(nil, first, off)
+	if n == 0 && err == nil {
+		return b, off, 0, io.ErrNoProgress
+	}
+	return b[n:], off + int64(n), n, err
+}
+
 // readAt must be called while holding either the Read or Write mutex in File.
 // This code is concurrent safe with itself, but not with Close.
 func (f *File) readAt(b []byte, off int64) (int, error) {
@@ -1433,7 +1575,7 @@ func (f *File) readAt(b []byte, off int64) (int, error) {
 		return 0, os.ErrClosed
 	}
 
-	if len(b) <= f.c.maxPacket {
+	if len(b) <= f.c.readChunkSize() {
 		// This should be able to be serviced with 1/2 requests.
 		// So, just do it directly.
 		return f.readChunkAt(nil, b, off)
@@ -1443,13 +1585,19 @@ func (f *File) readAt(b []byte, off int64) (int, error) {
 		return f.readAtSequential(b, off)
 	}
 
-	// Split the read into multiple maxPacket-sized concurrent reads bounded by maxConcurrentRequests.
-	// This allows writes with a suitably large buffer to transfer data at a much faster rate
+	b, off, chunkSize, err := f.readFirstChunkAt(b, off, f.c.readChunkSize())
+	n := chunkSize
+	if err != nil {
+		return n, err
+	}
+
+	// Split the remaining read into concurrent chunks bounded by maxConcurrentRequests.
+	// This allows reads with a suitably large buffer to transfer data at a much faster rate
 	// by overlapping round trip times.
 
 	cancel := make(chan struct{})
 
-	concurrency := len(b)/f.c.maxPacket + 1
+	concurrency := len(b)/chunkSize + 1
 	if concurrency > f.c.maxConcurrentRequests || concurrency < 1 {
 		concurrency = f.c.maxConcurrentRequests
 	}
@@ -1465,13 +1613,12 @@ func (f *File) readAt(b []byte, off int64) (int, error) {
 	}
 	workCh := make(chan work)
 
-	// Slice: cut up the Read into any number of buffers of length <= f.c.maxPacket, and at appropriate offsets.
+	// Slice: cut up the Read into any number of buffers of length <= the max read chunk, and at appropriate offsets.
 	go func() {
 		defer close(workCh)
 
 		b := b
 		offset := off
-		chunkSize := f.c.maxPacket
 
 		for len(b) > 0 {
 			rb := b
@@ -1531,11 +1678,10 @@ func (f *File) readAt(b []byte, off int64) (int, error) {
 						if err == nil {
 							n = copy(packet.b, data)
 
-							// For normal disk files, it is guaranteed that this will read
-							// the specified number of bytes, or up to end of file.
-							// This implies, if we have a short read, that means EOF.
 							if n < len(packet.b) {
-								err = io.EOF
+								read, readErr := f.readAtSequential(packet.b[n:], packet.off+int64(n))
+								n += read
+								err = readErr
 							}
 						}
 
@@ -1578,16 +1724,16 @@ func (f *File) readAt(b []byte, off int64) (int, error) {
 
 	if firstErr.err != nil {
 		// firstErr.err != nil if and only if firstErr.off > our starting offset.
-		return int(firstErr.off - off), firstErr.err
+		return n + int(firstErr.off-off), firstErr.err
 	}
 
 	// As per spec for io.ReaderAt, we return nil error if and only if we read everything.
-	return len(b), nil
+	return n + len(b), nil
 }
 
 // writeToSequential implements WriteTo, but works sequentially with no parallelism.
 func (f *File) writeToSequential(w io.Writer) (written int64, err error) {
-	b := make([]byte, f.c.maxPacket)
+	b := make([]byte, f.c.readChunkSize())
 	ch := make(chan result, 1) // reusable channel
 
 	for {
@@ -1647,20 +1793,19 @@ func (f *File) WriteTo(w io.Writer) (written int64, err error) {
 		return 0, err
 	}
 
+	chunkSize := f.c.readChunkSize()
 	fileSize := fileStat.Size
-	if fileSize <= uint64(f.c.maxPacket) || !isRegular(fileStat.Mode) {
+	if fileSize <= uint64(chunkSize) || !isRegular(fileStat.Mode) {
 		// only regular files are guaranteed to return (full read) xor (partial read, next error)
 		return f.writeToSequential(w)
 	}
 
-	concurrency64 := fileSize/uint64(f.c.maxPacket) + 1 // a bad guess, but better than no guess
+	concurrency64 := fileSize/uint64(chunkSize) + 1 // a bad guess, but better than no guess
 	if concurrency64 > uint64(f.c.maxConcurrentRequests) || concurrency64 < 1 {
 		concurrency64 = uint64(f.c.maxConcurrentRequests)
 	}
 	// Now that concurrency64 is saturated to an int value, we know this assignment cannot possibly overflow.
 	concurrency := int(concurrency64)
-
-	chunkSize := f.c.maxPacket
 	pool := newBufPool(concurrency, chunkSize)
 	resPool := newResChanPool(concurrency)
 
@@ -1909,19 +2054,19 @@ func (f *File) writeAtConcurrent(b []byte, off int64) (int, error) {
 	}
 	workCh := make(chan work)
 
-	concurrency := len(b)/f.c.maxPacket + 1
+	chunkSize := f.c.writeChunkSize()
+	concurrency := len(b)/chunkSize + 1
 	if concurrency > f.c.maxConcurrentRequests || concurrency < 1 {
 		concurrency = f.c.maxConcurrentRequests
 	}
 
 	pool := newResChanPool(concurrency)
 
-	// Slice: cut up the Read into any number of buffers of length <= f.c.maxPacket, and at appropriate offsets.
+	// Slice: cut up the Write into any number of buffers of length <= the max write chunk, and at appropriate offsets.
 	go func() {
 		defer close(workCh)
 
 		var read int
-		chunkSize := f.c.maxPacket
 
 		for read < len(b) {
 			wb := b[read:]
@@ -2031,7 +2176,8 @@ func (f *File) WriteAt(b []byte, off int64) (written int, err error) {
 // writeAt must be called while holding either the Read or Write mutex in File.
 // This code is concurrent safe with itself, but not with Close.
 func (f *File) writeAt(b []byte, off int64) (written int, err error) {
-	if len(b) <= f.c.maxPacket {
+	chunkSize := f.c.writeChunkSize()
+	if len(b) <= chunkSize {
 		// We can do this in one write.
 		return f.writeChunkAt(nil, b, off)
 	}
@@ -2041,8 +2187,6 @@ func (f *File) writeAt(b []byte, off int64) (written int, err error) {
 	}
 
 	ch := make(chan result, 1) // reusable channel
-
-	chunkSize := f.c.maxPacket
 
 	for written < len(b) {
 		wb := b[written:]
@@ -2110,11 +2254,11 @@ func (f *File) readFromWithConcurrency(r io.Reader, concurrency int) (read int64
 
 	pool := newResChanPool(concurrency)
 
-	// Slice: cut up the Read into any number of buffers of length <= f.c.maxPacket, and at appropriate offsets.
+	// Slice: cut up the Write into any number of buffers of length <= the max write chunk, and at appropriate offsets.
 	go func() {
 		defer close(workCh)
 
-		b := make([]byte, f.c.maxPacket)
+		b := make([]byte, f.c.writeChunkSize())
 		off := f.offset
 
 		for {
@@ -2277,11 +2421,12 @@ func (f *File) ReadFrom(r io.Reader) (int64, error) {
 			return f.readFromWithConcurrency(r, f.c.maxConcurrentRequests)
 		}
 
-		if remain > int64(f.c.maxPacket) {
+		chunkSize := int64(f.c.writeChunkSize())
+		if remain > chunkSize {
 			// Otherwise, only use concurrency, if it would be at least two packets.
 
 			// This is the best reasonable guess we can make.
-			concurrency64 := remain/int64(f.c.maxPacket) + 1
+			concurrency64 := remain/chunkSize + 1
 
 			// We need to cap this value to an `int` size value to avoid overflow on 32-bit machines.
 			// So, we may as well pre-cap it to `f.c.maxConcurrentRequests`.
@@ -2295,7 +2440,7 @@ func (f *File) ReadFrom(r io.Reader) (int64, error) {
 
 	ch := make(chan result, 1) // reusable channel
 
-	b := make([]byte, f.c.maxPacket)
+	b := make([]byte, f.c.writeChunkSize())
 
 	var read int64
 	for {
