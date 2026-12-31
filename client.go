@@ -459,11 +459,14 @@ type Client struct {
 	conn     clientConn
 	stderrTo io.Writer
 
-	maxPacket   uint32
-	maxDataLen  int
-	maxInflight int
+	maxPacket       uint32
+	maxDataLen      int
+	maxReadDataLen  int
+	maxWriteDataLen int
+	maxInflight     int
 
-	exts map[string]string
+	exts   map[string]string
+	limits *openssh.LimitsExtendedReplyPacket
 
 	handlesMu          sync.Mutex
 	handles            map[string]struct{}
@@ -735,7 +738,8 @@ func NewClient[CL SSHClient[SESS], SESS SSHSession](ctx context.Context, conn CL
 // NewClientPipe creates a new SFTP client given a Reader and WriteCloser.
 // This can be used for connecting an SFTP server over TCP/TLS, or by using the system's ssh client program.
 //
-// The given context is only used for the negotiation of init and version packets.
+// The given context is only used for the negotiation of init and version packets,
+// and querying the server's limits.
 func NewClientPipe(ctx context.Context, rd io.Reader, wr io.WriteCloser, opts ...ClientOption) (*Client, error) {
 	return newClientPipe(ctx, rd, nil, wr, nil, opts)
 }
@@ -796,6 +800,11 @@ func newClientPipe(ctx context.Context, rd, stderr io.Reader, wr io.WriteCloser,
 			cl.conn.disconnect(err)
 		}
 	}()
+
+	if err := cl.initLimits(ctx); err != nil {
+		cl.Close()
+		return nil, err
+	}
 
 	return cl, nil
 }
@@ -1188,6 +1197,77 @@ func (cl *Client) GetExtension(name string) string {
 // To test for anything wider than extension data, use [Client.GetExtension].
 func (cl *Client) HasExtension(extension *sshfx.ExtensionPair) bool {
 	return cl.exts[extension.Name] == extension.Data
+}
+
+// Limits returns the limits reported by the server through the limits@openssh.com extension.
+//
+// If the server does not support the extension, Limits returns sshfx.StatusOpUnsupported.
+func (cl *Client) Limits() (*openssh.LimitsExtendedReplyPacket, error) {
+	if cl.limits == nil {
+		return nil, sshfx.StatusOpUnsupported
+	}
+
+	limits := *cl.limits
+	return &limits, nil
+}
+
+// initLimits queries the server for its limits when the limits@openssh.com
+// extension is advertised, and caps the request sizes accordingly.
+func (cl *Client) initLimits(ctx context.Context) error {
+	if !cl.HasExtension(openssh.ExtensionLimits()) {
+		return nil
+	}
+
+	resp, err := getPacket[*openssh.LimitsExtendedReplyPacket](ctx, nil, cl, &openssh.LimitsExtendedPacket{})
+	if err != nil {
+		return err
+	}
+
+	limits := *resp
+	cl.limits = &limits
+	cl.applyLimits(&limits)
+	return nil
+}
+
+func (cl *Client) applyLimits(limits *openssh.LimitsExtendedReplyPacket) {
+	maxRead := cl.maxDataLen
+	maxWrite := cl.maxDataLen
+
+	if limits.MaxPacketLength > 0 {
+		maxData := uint64(1)
+		if limits.MaxPacketLength > uint64(sshfx.MaxPacketLengthOverhead) {
+			maxData = limits.MaxPacketLength - uint64(sshfx.MaxPacketLengthOverhead)
+		}
+		maxRead = capDataLen(maxRead, maxData)
+		maxWrite = capDataLen(maxWrite, maxData)
+	}
+
+	maxRead = capDataLen(maxRead, limits.MaxReadLength)
+	maxWrite = capDataLen(maxWrite, limits.MaxWriteLength)
+
+	cl.maxReadDataLen = maxRead
+	cl.maxWriteDataLen = maxWrite
+}
+
+func capDataLen(current int, limit uint64) int {
+	if limit == 0 || limit >= uint64(current) {
+		return current
+	}
+	return int(limit)
+}
+
+func (cl *Client) readDataLen() int {
+	if cl.maxReadDataLen > 0 && cl.maxReadDataLen < cl.maxDataLen {
+		return cl.maxReadDataLen
+	}
+	return cl.maxDataLen
+}
+
+func (cl *Client) writeDataLen() int {
+	if cl.maxWriteDataLen > 0 && cl.maxWriteDataLen < cl.maxDataLen {
+		return cl.maxWriteDataLen
+	}
+	return cl.maxDataLen
 }
 
 // StatVFS retrieves VFS statistics from a remote host.
@@ -1844,7 +1924,7 @@ func (f *File) writeatSeq(ctx context.Context, b []byte, off int64) (written int
 		Offset: uint64(off),
 	}
 
-	chunkSize := f.cl.maxDataLen
+	chunkSize := f.cl.writeDataLen()
 
 	for len(b) > 0 {
 		n := min(len(b), chunkSize)
@@ -1864,7 +1944,7 @@ func (f *File) writeatSeq(ctx context.Context, b []byte, off int64) (written int
 }
 
 func (f *File) writeat(ctx context.Context, b []byte, off int64) (written int, err error) {
-	if len(b) <= f.cl.maxDataLen {
+	if len(b) <= f.cl.writeDataLen() {
 		// This should be able to be serviced with just 1 request.
 		// So, just do it sequentially.
 		return f.writeatSeq(ctx, b, off)
@@ -1875,7 +1955,7 @@ func (f *File) writeat(ctx context.Context, b []byte, off int64) (written int, e
 		return 0, f.wrapErr("writeat", err)
 	}
 
-	// Split the write into multiple maxPacket sized concurrent writes bounded by maxInflight.
+	// Split the write into multiple max data length sized concurrent writes bounded by maxInflight.
 	// This allows writes with a suitably large buffer to transfer data at a much faster rate
 	// due to overlapping round trip times.
 
@@ -1895,14 +1975,14 @@ func (f *File) writeat(ctx context.Context, b []byte, off int64) (written int, e
 	sendCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Dispatch: Read and dispatch into any number of Writes of length <= f.cl.maxDataLen.
+	// Dispatch: Read and dispatch into any number of Writes of length <= the max write data length.
 	go func() {
 		defer close(workCh)
 
 		ctx := sendCtx // shadow ctx so we cannot accidentally reference the parent context here.
 
 		b := b
-		chunkSize := f.cl.maxDataLen
+		chunkSize := f.cl.writeDataLen()
 
 		req := &sshfx.WritePacket{
 			Handle: handle,
@@ -2033,7 +2113,7 @@ func (f *File) readFromSequential(ctx context.Context, r io.Reader) (read int64,
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	b := make([]byte, f.cl.maxDataLen)
+	b := make([]byte, f.cl.writeDataLen())
 
 	req := &sshfx.WritePacket{
 		Handle: handle,
@@ -2097,7 +2177,7 @@ func (f *File) ReadFrom(r io.Reader) (read int64, err error) {
 	defer f.mu.Unlock()
 
 	ctx := context.Background()
-	chunkSize := f.cl.maxDataLen
+	chunkSize := f.cl.writeDataLen()
 
 	type work struct {
 		reqid uint32
@@ -2116,7 +2196,7 @@ func (f *File) ReadFrom(r io.Reader) (read int64, err error) {
 	sendCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Dispatch: Read and dispatch into any number of Writes of length <= f.cl.maxDataLen.
+	// Dispatch: Read and dispatch into any number of Writes of length <= the max write data length.
 	go func() {
 		defer close(workCh)
 
@@ -2244,7 +2324,7 @@ func (f *File) readatSeq(ctx context.Context, b []byte, off int64) (read int, er
 
 	var resp sshfx.DataPacket
 
-	chunkSize := f.cl.maxDataLen
+	chunkSize := f.cl.readDataLen()
 
 	for len(b) > 0 {
 		n := min(len(b), chunkSize)
@@ -2282,7 +2362,7 @@ func (f *File) readatSeq(ctx context.Context, b []byte, off int64) (read int, er
 }
 
 func (f *File) readat(ctx context.Context, b []byte, off int64) (read int, err error) {
-	if len(b) <= f.cl.maxDataLen {
+	if len(b) <= f.cl.readDataLen() {
 		// This should be able to be serviced most times with only 1 request.
 		// So, just do it sequentially.
 		return f.readatSeq(ctx, b, off)
@@ -2311,18 +2391,18 @@ func (f *File) readat(ctx context.Context, b []byte, off int64) (read int, err e
 	}
 	errCh := make(chan rwErr)
 
-	// Split the read into multiple maxDataLen-sized concurrent reads.
+	// Split the read into multiple max read data length sized concurrent reads.
 	// This allows reads with a suitably large buffer to transfer data at a much faster rate
 	// by overlapping round trip times.
 
-	// Dispatch: Dispatch into any number of Reads of length <= f.cl.maxDataLen.
+	// Dispatch: Dispatch into any number of Reads of length <= the max read data length.
 	go func() {
 		defer close(workCh)
 
 		ctx := sendCtx // shadow ctx so we cannot accidentally reference the parent context here.
 
 		b := b
-		chunkSize := f.cl.maxDataLen
+		chunkSize := f.cl.readDataLen()
 
 		req := &sshfx.ReadPacket{
 			Handle: handle,
@@ -2461,7 +2541,7 @@ func (f *File) writeToSequential(w io.Writer) (written int64, err error) {
 	defer f.mu.Unlock()
 
 	ctx := context.Background()
-	b := make([]byte, f.cl.maxDataLen)
+	b := make([]byte, f.cl.readDataLen())
 
 	req := &sshfx.ReadPacket{
 		Handle: handle,
@@ -2524,7 +2604,7 @@ func (f *File) WriteTo(w io.Writer) (written int64, err error) {
 
 	ctx := context.Background()
 
-	chunkSize := f.cl.maxDataLen
+	chunkSize := f.cl.readDataLen()
 
 	type work struct {
 		reqid uint32
@@ -2547,7 +2627,7 @@ func (f *File) WriteTo(w io.Writer) (written int64, err error) {
 
 	var readErr error
 
-	// Dispatch: Dispatch into any number of Reads of length <= f.cl.maxDataLen.
+	// Dispatch: Dispatch into any number of Reads of length <= the max read data length.
 	go func() {
 		defer close(workCh)
 
