@@ -276,25 +276,32 @@ func frameReply(typ fxp, body []byte) []byte {
 	return append(marshalUint32(nil, uint32(len(b))), b...)
 }
 
-// readRequest reads one length-prefixed request packet from r and returns its
-// type and request id. The SSH_FXP_INIT handshake packet carries a version in
-// place of an id; callers special-case it on the type.
-func readRequest(r io.Reader) (typ fxp, id uint32, ok bool) {
+// readRequestPacket reads one length-prefixed request packet from r and returns
+// its type, request id, and body after the id. The SSH_FXP_INIT handshake packet
+// carries a version in place of an id; callers special-case it on the type.
+func readRequestPacket(r io.Reader) (typ fxp, id uint32, body []byte, ok bool) {
 	hdr := make([]byte, 4)
 	if _, err := io.ReadFull(r, hdr); err != nil {
-		return 0, 0, false
+		return 0, 0, nil, false
 	}
 	n, _ := unmarshalUint32(hdr)
-	body := make([]byte, n)
+	body = make([]byte, n)
 	if _, err := io.ReadFull(r, body); err != nil {
-		return 0, 0, false
+		return 0, 0, nil, false
 	}
 	if len(body) < 5 {
-		return 0, 0, false
+		return 0, 0, nil, false
 	}
 	typ = fxp(body[0])
 	id, _ = unmarshalUint32(body[1:])
-	return typ, id, true
+	return typ, id, body[5:], true
+}
+
+// readRequest reads one length-prefixed request packet from r and returns its
+// type and request id.
+func readRequest(r io.Reader) (typ fxp, id uint32, ok bool) {
+	typ, id, _, ok = readRequestPacket(r)
+	return typ, id, ok
 }
 
 // startScriptedClient wires a *Client to a scripted server over synchronized
@@ -334,6 +341,197 @@ func startScriptedClient(t *testing.T, reply func(typ fxp, id uint32) (fxp, []by
 		t.Fatal(err)
 	}
 	return c
+}
+
+// startScriptedClientWithExtensions is like startScriptedClient, but lets the
+// server advertise extensions in its SSH_FXP_VERSION reply and includes the
+// request body (after the id) in the reply callback.
+func startScriptedClientWithExtensions(t *testing.T, extensions []sshExtensionPair, reply func(typ fxp, id uint32, body []byte) (fxp, []byte, bool), opts ...ClientOption) *Client {
+	t.Helper()
+
+	cr, sw := io.Pipe() // client reads what the server writes
+	sr, cw := io.Pipe() // server reads what the client writes
+
+	go func() {
+		defer sw.Close()
+		for {
+			typ, id, body, ok := readRequestPacket(sr)
+			if !ok {
+				return
+			}
+			if typ == sshFxpInit {
+				sendPacket(sw, &sshFxVersionPacket{Version: sftpProtocolVersion, Extensions: extensions})
+				continue
+			}
+			rtyp, rbody, ok := reply(typ, id, body)
+			if !ok {
+				return
+			}
+			if _, err := sw.Write(frameReply(rtyp, rbody)); err != nil {
+				return
+			}
+		}
+	}()
+
+	c, err := NewClientPipe(cr, cw, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func limitsReplyBody(id uint32, limits Limits) []byte {
+	b := marshalUint32(nil, id)
+	b = marshalUint64(b, limits.MaxPacketLength)
+	b = marshalUint64(b, limits.MaxReadLength)
+	b = marshalUint64(b, limits.MaxWriteLength)
+	return marshalUint64(b, limits.MaxOpenHandles)
+}
+
+// requestLength returns the length field from an SSH_FXP_READ or SSH_FXP_WRITE
+// request body after the id: string(handle), uint64(offset), uint32(length).
+func requestLength(body []byte) (uint32, bool) {
+	_, b, err := unmarshalStringSafe(body)
+	if err != nil || len(b) < 12 {
+		return 0, false
+	}
+	length, _, err := unmarshalUint32Safe(b[8:])
+	return length, err == nil
+}
+
+func TestClientLimits(t *testing.T) {
+	const (
+		wantPacket = 34000
+		wantRead   = 4096
+		wantWrite  = 2048
+		wantOpen   = 3
+	)
+
+	var maxReadReq, maxWriteReq uint32
+	var limitsRequests int
+
+	c := startScriptedClientWithExtensions(t,
+		[]sshExtensionPair{{Name: "limits@openssh.com", Data: "1"}},
+		func(typ fxp, id uint32, body []byte) (fxp, []byte, bool) {
+			switch typ {
+			case sshFxpExtended:
+				name, _, err := unmarshalStringSafe(body)
+				if err != nil || name != "limits@openssh.com" {
+					t.Errorf("extended request = %q, %v; want limits@openssh.com", name, err)
+				}
+				limitsRequests++
+				return sshFxpExtendedReply, limitsReplyBody(id, Limits{
+					MaxPacketLength: wantPacket,
+					MaxReadLength:   wantRead,
+					MaxWriteLength:  wantWrite,
+					MaxOpenHandles:  wantOpen,
+				}), true
+
+			case sshFxpOpen:
+				return sshFxpHandle, marshalString(marshalUint32(nil, id), "somehandle"), true
+
+			case sshFxpRead:
+				n, ok := requestLength(body)
+				if !ok {
+					t.Error("failed to parse read request length")
+					return 0, nil, false
+				}
+				if n > maxReadReq {
+					maxReadReq = n
+				}
+				return sshFxpData, marshalString(marshalUint32(nil, id), string(make([]byte, n))), true
+
+			case sshFxpWrite:
+				n, ok := requestLength(body)
+				if !ok {
+					t.Error("failed to parse write request length")
+					return 0, nil, false
+				}
+				if n > maxWriteReq {
+					maxWriteReq = n
+				}
+				return sshFxpStatus, statusBody(marshalUint32(nil, id), sshFxOk), true
+
+			default:
+				return 0, nil, false
+			}
+		},
+	)
+
+	defer c.Close()
+
+	if limitsRequests != 1 {
+		t.Errorf("limits requests = %d, want 1", limitsRequests)
+	}
+
+	got, err := c.Limits()
+	if err != nil {
+		t.Fatalf("Limits() error = %v", err)
+	}
+	want := Limits{
+		MaxPacketLength: wantPacket,
+		MaxReadLength:   wantRead,
+		MaxWriteLength:  wantWrite,
+		MaxOpenHandles:  wantOpen,
+	}
+	if *got != want {
+		t.Errorf("Limits() = %+v, want %+v", *got, want)
+	}
+
+	f := &File{c: c, path: "somefile", handle: "somehandle"}
+	const dataLen = 5000
+	if n, err := f.Write(make([]byte, dataLen)); err != nil || n != dataLen {
+		t.Fatalf("Write() = (%d, %v), want (%d, nil)", n, err, dataLen)
+	}
+	if maxWriteReq == 0 || maxWriteReq > wantWrite {
+		t.Errorf("largest write request = %d, want 1..%d", maxWriteReq, wantWrite)
+	}
+
+	if n, err := f.ReadAt(make([]byte, dataLen), 0); err != nil || n != dataLen {
+		t.Fatalf("ReadAt() = (%d, %v), want (%d, nil)", n, err, dataLen)
+	}
+	if maxReadReq == 0 || maxReadReq > wantRead {
+		t.Errorf("largest read request = %d, want 1..%d", maxReadReq, wantRead)
+	}
+}
+
+func TestClientLimitsPacketLengthCapsRequestSize(t *testing.T) {
+	c := startScriptedClientWithExtensions(t,
+		[]sshExtensionPair{{Name: "limits@openssh.com", Data: "1"}},
+		func(typ fxp, id uint32, body []byte) (fxp, []byte, bool) {
+			if typ != sshFxpExtended {
+				return 0, nil, false
+			}
+			return sshFxpExtendedReply, limitsReplyBody(id, Limits{
+				MaxPacketLength: 2000,
+			}), true
+		},
+	)
+	defer c.Close()
+
+	if got, want := c.readChunkSize(), 2000-maxPacketOverhead; got != want {
+		t.Errorf("readChunkSize() = %d, want %d", got, want)
+	}
+	if got, want := c.writeChunkSize(), 2000-maxPacketOverhead; got != want {
+		t.Errorf("writeChunkSize() = %d, want %d", got, want)
+	}
+}
+
+func TestClientLimitsNotAdvertised(t *testing.T) {
+	c := startScriptedClient(t, func(typ fxp, id uint32) (fxp, []byte, bool) {
+		t.Fatalf("unexpected request type %v", typ)
+		return 0, nil, false
+	})
+	defer c.Close()
+
+	if _, err := c.Limits(); err == nil {
+		t.Fatal("Limits() error = nil, want unsupported")
+	} else {
+		var statusErr *StatusError
+		if !errors.As(err, &statusErr) || statusErr.Code != sshFxOPUnsupported {
+			t.Fatalf("Limits() error = %v, want *StatusError with SSH_FX_OP_UNSUPPORTED", err)
+		}
+	}
 }
 
 func TestClientReadDataReply(t *testing.T) {

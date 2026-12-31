@@ -1317,6 +1317,33 @@ func (p *sshFxpStatvfsPacket) MarshalBinary() ([]byte, error) {
 	return b, nil
 }
 
+// Limits describes the server limits reported by the limits@openssh.com extension.
+type Limits struct {
+	MaxPacketLength uint64 /* total size of a single SFTP packet */
+	MaxReadLength   uint64 /* largest length in an SSH_FXP_READ request */
+	MaxWriteLength  uint64 /* largest length in an SSH_FXP_WRITE request */
+	MaxOpenHandles  uint64 /* maximum number of active handles */
+}
+
+type sshFxpLimitsPacket struct {
+	ID uint32
+}
+
+func (p *sshFxpLimitsPacket) id() uint32 { return p.ID }
+
+func (p *sshFxpLimitsPacket) MarshalBinary() ([]byte, error) {
+	const ext = "limits@openssh.com"
+	l := 4 + 1 + 4 + // uint32(length) + byte(type) + uint32(id)
+		4 + len(ext)
+
+	b := make([]byte, 4, l)
+	b = append(b, sshFxpExtended)
+	b = marshalUint32(b, p.ID)
+	b = marshalString(b, ext)
+
+	return b, nil
+}
+
 // A StatVFS contains statistics about a filesystem.
 type StatVFS struct {
 	ID      uint32
