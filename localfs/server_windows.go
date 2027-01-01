@@ -152,7 +152,7 @@ func (f *winRoot) Stat() (*sshfx.Attributes, error) {
 	attrs := new(sshfx.Attributes)
 	attrs.SetSize(0)
 	attrs.SetACModTime(f.mtime, f.mtime)
-	attrs.SetPermissions(0555)
+	attrs.SetPermissions(sshfx.ModeDir | 0555)
 	return attrs, nil
 }
 

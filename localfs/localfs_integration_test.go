@@ -452,15 +452,17 @@ func TestOpenReadWrite(t *testing.T) {
 		t.Fatalf("Stat() = %T, wrong type", sys)
 	}
 
-	if attrs.Size != 4 {
-		t.Errorf("Stat().Size = %d, but expected 4", attrs.Size)
+	if size := attrs.GetSize(); size != 4 {
+		t.Errorf("Stat().Size = %d, but expected 4", size)
 	}
 
-	if got := fmt.Sprint(attrs.UID); myUID != "" && got != myUID {
+	uid, gid := attrs.GetUserGroup()
+
+	if got := fmt.Sprint(uid); myUID != "" && got != myUID {
 		t.Errorf("Stat().UID = %s, but expected %s", got, myUID)
 	}
 
-	if got := fmt.Sprint(attrs.GID); myGID != "" && got != myGID {
+	if got := fmt.Sprint(gid); myGID != "" && got != myGID {
 		t.Errorf("Stat().GID = %s, but expected %s", got, myGID)
 	}
 
@@ -469,15 +471,17 @@ func TestOpenReadWrite(t *testing.T) {
 		permExpect = 0666
 	}
 
-	if expect := sshfx.ModeRegular | permExpect; attrs.Permissions != expect {
-		t.Errorf("Stat().Permissions = %#o, but expected %#o", attrs.Permissions, expect)
+	if got, expect := attrs.GetPermissions(), sshfx.ModeRegular|permExpect; got != expect {
+		t.Errorf("Stat().Permissions = %#o, but expected %#o", got, expect)
 	}
 
-	if attrs.ATime == 0 {
+	atime, mtime := attrs.GetACModTime()
+
+	if atime == 0 {
 		t.Errorf("Stat().ATime shouldn’t be zero")
 	}
 
-	if attrs.MTime == 0 {
+	if mtime == 0 {
 		t.Errorf("Stat().MTime shouldn’t be zero")
 	}
 
