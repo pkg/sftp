@@ -597,7 +597,7 @@ func (p *sshFxpRenamePacket) respond(svr *Server) responsePacket {
 		return statusFromError(p.ID, &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EEXIST})
 	}
 
-	return statusFromError(p.ID, os.Rename(oldpath, newpath))
+	return statusFromError(p.ID, svr.rename(oldpath, newpath))
 }
 
 func (p *sshFxpSetstatPacket) respond(svr *Server) responsePacket {

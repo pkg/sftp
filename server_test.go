@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"runtime"
+	"strconv"
 	"sync"
 	"syscall"
 	"testing"
@@ -399,6 +400,117 @@ func TestRenameDoesNotOverwrite(t *testing.T) {
 	b, err = os.ReadFile(newpath)
 	require.NoError(t, err)
 	assert.Equal(t, "posix", string(b))
+
+	checkServerAllocator(t, server)
+}
+
+// Ensure that only one of several sessions renaming to the same new path succeeds,
+// and that the files of the others are left alone.
+func TestRenameDoesNotOverwriteConcurrent(t *testing.T) {
+	// On Windows, the check for an existing file is not atomic.
+	skipIfWindows(t)
+
+	// A session handles its own renames one at a time, so each of these needs a server of its own.
+	var clients [4]*Client
+	for i := range clients {
+		client, server := clientServerPair(t)
+		defer client.Close()
+		defer server.Close()
+		clients[i] = client
+	}
+
+	for range 100 {
+		dir := t.TempDir()
+		newpath := path.Join(dir, "new")
+
+		var oldpaths [len(clients)]string
+		for i := range oldpaths {
+			oldpaths[i] = path.Join(dir, strconv.Itoa(i))
+			require.NoError(t, os.WriteFile(oldpaths[i], []byte(oldpaths[i]), 0o644))
+		}
+
+		var errs [len(clients)]error
+		var wg sync.WaitGroup
+		for i, client := range clients {
+			wg.Go(func() {
+				errs[i] = client.Rename(oldpaths[i], newpath)
+			})
+		}
+		wg.Wait()
+
+		var succeeded int
+		for i, err := range errs {
+			name := oldpaths[i]
+			if err == nil {
+				succeeded++
+				assert.NoFileExists(t, oldpaths[i])
+				name = newpath
+			}
+
+			b, err := os.ReadFile(name)
+			require.NoError(t, err)
+			require.Equal(t, oldpaths[i], string(b))
+		}
+		require.Equal(t, 1, succeeded)
+	}
+}
+
+// Ensure that SSH_FXP_RENAME still moves what cannot be hard linked, or should not be.
+func TestRenameDirectoryAndSymlink(t *testing.T) {
+	skipIfWindows(t)
+
+	client, server := clientServerPair(t)
+	defer client.Close()
+	defer server.Close()
+
+	dir := t.TempDir()
+
+	olddir := path.Join(dir, "olddir")
+	newdir := path.Join(dir, "newdir")
+	require.NoError(t, os.Mkdir(olddir, 0o755))
+	require.NoError(t, os.WriteFile(path.Join(olddir, "file"), []byte("content"), 0o644))
+
+	require.NoError(t, client.Rename(olddir, newdir))
+	assert.NoDirExists(t, olddir)
+	assert.FileExists(t, path.Join(newdir, "file"))
+
+	oldlink := path.Join(dir, "oldlink")
+	newlink := path.Join(dir, "newlink")
+	require.NoError(t, os.Symlink("newdir/file", oldlink))
+
+	require.NoError(t, client.Rename(oldlink, newlink))
+	_, err := os.Lstat(oldlink)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	target, err := os.Readlink(newlink)
+	require.NoError(t, err)
+	assert.Equal(t, "newdir/file", target)
+
+	checkServerAllocator(t, server)
+}
+
+// Ensure that SSH_FXP_RENAME does not leave the file under both names when the old one cannot be removed.
+func TestRenameCannotRemoveOld(t *testing.T) {
+	skipIfWindows(t)
+	if os.Getuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+
+	client, server := clientServerPair(t)
+	defer client.Close()
+	defer server.Close()
+
+	dir := t.TempDir()
+	readonly := path.Join(dir, "readonly")
+	oldpath := path.Join(readonly, "old")
+	newpath := path.Join(dir, "new")
+	require.NoError(t, os.Mkdir(readonly, 0o755))
+	require.NoError(t, os.WriteFile(oldpath, []byte("old"), 0o644))
+	require.NoError(t, os.Chmod(readonly, 0o555))
+	defer os.Chmod(readonly, 0o755)
+
+	assert.ErrorIs(t, client.Rename(oldpath, newpath), os.ErrPermission)
+	assert.FileExists(t, oldpath)
+	assert.NoFileExists(t, newpath)
 
 	checkServerAllocator(t, server)
 }

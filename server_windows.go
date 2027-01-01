@@ -187,3 +187,10 @@ func (s *Server) stat(name string) (os.FileInfo, error) {
 	}
 	return os.Stat(name)
 }
+
+// rename renames oldpath to newpath, where the caller has already checked that newpath does not exist.
+func (s *Server) rename(oldpath, newpath string) error {
+	// This is racy, as os.Rename replaces a newpath created since that check.
+	// Linking newpath and removing oldpath is no alternative here, as an open file usually can't be removed.
+	return os.Rename(oldpath, newpath)
+}

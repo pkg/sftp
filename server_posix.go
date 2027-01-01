@@ -64,3 +64,28 @@ func (s *Server) lstat(name string) (os.FileInfo, error) {
 func (s *Server) stat(name string) (os.FileInfo, error) {
 	return os.Stat(name)
 }
+
+// rename renames oldpath to newpath, where the caller has already checked that newpath does not exist.
+func (s *Server) rename(oldpath, newpath string) error {
+	// The caller's check is racy, and os.Rename would replace a newpath created since then.
+	// Like OpenSSH, link and then remove a regular file, as os.Link never replaces newpath.
+	if fi, err := os.Lstat(oldpath); err == nil && fi.Mode().IsRegular() {
+		err := os.Link(oldpath, newpath)
+		if err == nil {
+			if err := os.Remove(oldpath); err != nil {
+				// Don't leave the file under both names.
+				_ = os.Remove(newpath)
+				return err
+			}
+			return nil
+		}
+
+		if errors.Is(err, fs.ErrExist) {
+			return err
+		}
+	}
+
+	// Anything but a regular file, or a file that can't be linked here because the filesystem
+	// or the system doesn't allow it, is still renamed with the racy check.
+	return os.Rename(oldpath, newpath)
+}
