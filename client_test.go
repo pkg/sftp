@@ -346,6 +346,9 @@ func TestClientReadDataReply(t *testing.T) {
 		{"valid", func(b []byte) []byte { return marshalString(b, payload) }, nil},
 		{"length exceeds bytes present", func(b []byte) []byte { return marshalUint32(b, 0x7fffffff) }, errShortPacket},
 		{"length prefix truncated", func(b []byte) []byte { return append(b, 0x00, 0x00) }, errShortPacket},
+		// An empty DATA reply makes no progress: EOF is an SSH_FX_EOF
+		// status, so this must error instead of re-issuing the request.
+		{"empty data", func(b []byte) []byte { return marshalString(b, "") }, io.ErrUnexpectedEOF},
 	}
 
 	for _, tc := range cases {
@@ -393,6 +396,24 @@ func TestClientReadAtConcurrentDataReply(t *testing.T) {
 	n, err := f.ReadAt(make([]byte, 4096), 0)
 	if !errors.Is(err, errShortPacket) {
 		t.Fatalf("error = %v, want %v", err, errShortPacket)
+	}
+	if n != 0 {
+		t.Errorf("n = %d, want 0", n)
+	}
+}
+
+// The concurrent path must reject an empty DATA reply too, rather than
+// treating the chunk as read and silently truncating the result.
+func TestClientReadAtConcurrentEmptyDataReply(t *testing.T) {
+	c := startScriptedClient(t, func(_ fxp, id uint32) (fxp, []byte, bool) {
+		return sshFxpData, marshalString(marshalUint32(nil, id), ""), true
+	}, MaxPacket(1024))
+	defer c.Close()
+
+	f := &File{c: c, path: "somefile", handle: "somehandle"}
+	n, err := f.ReadAt(make([]byte, 4096), 0)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("error = %v, want %v", err, io.ErrUnexpectedEOF)
 	}
 	if n != 0 {
 		t.Errorf("n = %d, want 0", n)

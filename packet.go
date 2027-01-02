@@ -303,6 +303,12 @@ func unmarshalStatus(id uint32, data []byte) error {
 // unmarshalDataReply parses an SSH_FXP_DATA reply, validating the id and the
 // declared data length against the bytes actually present. It returns the data
 // payload as a sub-slice of data.
+//
+// A zero-length payload is rejected: every caller requested at least one
+// byte, and end of file is reported with an SSH_FX_EOF status, not an empty
+// SSH_FXP_DATA. Accepting it would make no progress, so the sequential read
+// loop would re-issue the same request forever (and the concurrent paths
+// would silently treat the chunk as read).
 func unmarshalDataReply(id uint32, data []byte) ([]byte, error) {
 	data, err := unmarshalSID(id, data)
 	if err != nil {
@@ -311,6 +317,9 @@ func unmarshalDataReply(id uint32, data []byte) ([]byte, error) {
 	l, data, err := unmarshalCount(data)
 	if err != nil {
 		return nil, err
+	}
+	if l == 0 {
+		return nil, io.ErrUnexpectedEOF
 	}
 	if l > len(data) {
 		return nil, errShortPacket
